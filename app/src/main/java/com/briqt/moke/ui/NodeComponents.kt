@@ -11,9 +11,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -88,7 +91,7 @@ internal fun latencyColor(latency: NodeLatency?): Color = when (latency) {
     NodeLatency.Testing, null -> MaterialTheme.colorScheme.primary
 }
 
-/** 一个节点的测速按钮：没测过显示「测速」，测完显示毫秒数 / 超时 / 不可达；点它重测。 */
+/** 一个节点的测速按钮：没测过显示测速图标（读屏读「测速」），测完显示毫秒数 / 超时 / 不可达；点它重测。 */
 @Composable
 internal fun LatencyButton(latency: NodeLatency?, onTest: () -> Unit, enabled: Boolean = true) {
     val testing = latency == NodeLatency.Testing
@@ -99,10 +102,11 @@ internal fun LatencyButton(latency: NodeLatency?, onTest: () -> Unit, enabled: B
         contentPadding = PaddingValues(horizontal = 8.dp),
         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = label },
     ) {
-        if (testing) {
-            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-        } else {
-            Text(label, color = latencyColor(latency), fontFamily = if (latency is NodeLatency.Ok) MokeMono else null,
+        when {
+            testing -> CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            latency == null -> Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(20.dp),
+                tint = if (enabled) latencyColor(null) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
+            else -> Text(label, color = latencyColor(latency), fontFamily = if (latency is NodeLatency.Ok) MokeMono else null,
                 style = MaterialTheme.typography.labelLarge)
         }
     }
