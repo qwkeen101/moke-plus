@@ -1,35 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 主题图标单色层：镂空口袋终端框 + 顶灯与「>+」，由系统着色。 -->
+<!-- 主题图标单色层：无框全屏终端三点与「>+」，由系统着色。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FF000000"
-        android:strokeWidth="4.0"
-        android:pathData="M37,30 H71 A10,10 0 0,1 81,40 V68 A10,10 0 0,1 71,78 H37 A10,10 0 0,1 27,68 V40 A10,10 0 0,1 37,30 Z" />
+        android:fillColor="#FF000000"
+        android:pathData="M31.4,34 A3.1,3.1 0 1,0 37.6,34 A3.1,3.1 0 1,0 31.4,34 Z" />
     <path
         android:fillColor="#FF000000"
-        android:pathData="M34.6,39.5 A2.1,2.1 0 1,0 38.8,39.5 A2.1,2.1 0 1,0 34.6,39.5 Z" />
+        android:pathData="M41.4,34 A3.1,3.1 0 1,0 47.6,34 A3.1,3.1 0 1,0 41.4,34 Z" />
     <path
         android:fillColor="#FF000000"
-        android:pathData="M42.1,39.5 A2.1,2.1 0 1,0 46.3,39.5 A2.1,2.1 0 1,0 42.1,39.5 Z" />
-    <path
-        android:fillColor="#FF000000"
-        android:pathData="M49.6,39.5 A2.1,2.1 0 1,0 53.8,39.5 A2.1,2.1 0 1,0 49.6,39.5 Z" />
+        android:pathData="M51.4,34 A3.1,3.1 0 1,0 57.6,34 A3.1,3.1 0 1,0 51.4,34 Z" />
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FF000000"
-        android:strokeWidth="4.4"
+        android:strokeWidth="6.2"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M36,52 L45.5,59.5 L36,67" />
+        android:pathData="M33.5,48.5 L47.5,60 L33.5,71.5" />
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FF000000"
-        android:strokeWidth="4.2"
+        android:strokeWidth="6.0"
         android:strokeLineCap="round"
-        android:pathData="M62,53 V66 M55.5,59.5 H68.5" />
+        android:pathData="M67,50.5 V69.5 M57.5,60 H76.5" />
 </vector>
