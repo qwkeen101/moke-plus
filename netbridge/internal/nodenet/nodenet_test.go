@@ -6,7 +6,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha224"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -447,7 +446,7 @@ func listen(t *testing.T, useTLS bool) net.Listener {
 // 204 for the latency probe's target.
 func startTrojanServer(t *testing.T, password string, useTLS bool) string {
 	ln := listen(t, useTLS)
-	sum := sha224.Sum224([]byte(password))
+	sum := sha256.Sum224([]byte(password))
 	key := hex.EncodeToString(sum[:])
 	go func() {
 		for {
