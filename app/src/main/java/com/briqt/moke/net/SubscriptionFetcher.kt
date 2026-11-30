@@ -1,8 +1,8 @@
 package com.briqt.moke.net
 
-import com.briqt.moke.BuildConfig
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +19,16 @@ class SubscriptionException(val reason: SubscriptionFailure, val httpCode: Int =
 object SubscriptionFetcher {
     const val MAX_BYTES = 8L * 1024 * 1024
 
+    // Many subscription panels / WAFs reject unknown User-Agents with HTTP 403 or omit
+    // VLESS Reality / Hysteria2 nodes unless a known modern client UA is presented.
+    internal val USER_AGENTS = listOf(
+        "clash-verge/v2.2.3",
+        "ClashMetaForAndroid/2.11.5.Meta",
+        "v2rayNG/1.9.39",
+        "sing-box/1.11.4",
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+    )
+
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -30,12 +40,34 @@ object SubscriptionFetcher {
 
     fun validUrl(text: String): Boolean = text.trim().toHttpUrlOrNull() != null && text.trim().length <= 8192
 
-    /** 阻塞调用。 */
+    /** 阻塞调用。遇到 403 / 406 时自动尝试其他常见客户端 User-Agent。 */
     fun fetch(url: String): String {
-        var target = url.trim().takeIf { it.length <= 8192 }?.toHttpUrlOrNull() ?: throw SubscriptionException(SubscriptionFailure.INVALID_URL)
+        val initial = url.trim().takeIf { it.length <= 8192 }?.toHttpUrlOrNull()
+            ?: throw SubscriptionException(SubscriptionFailure.INVALID_URL)
+        var lastError: SubscriptionException? = null
+        for (ua in USER_AGENTS) {
+            try {
+                return fetchOnce(initial, ua)
+            } catch (e: SubscriptionException) {
+                if (e.reason == SubscriptionFailure.HTTP && (e.httpCode == 403 || e.httpCode == 406)) {
+                    lastError = e
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastError ?: SubscriptionException(SubscriptionFailure.HTTP, 403)
+    }
+
+    private fun fetchOnce(initial: HttpUrl, userAgent: String): String {
+        var target = initial
         repeat(MAX_REDIRECTS + 1) {
-            // A neutral client name: many panels answer it with the portable Base64 link list.
-            val request = Request.Builder().url(target).header("User-Agent", "moke/${BuildConfig.VERSION_NAME}").get().build()
+            val request = Request.Builder()
+                .url(target)
+                .header("User-Agent", userAgent)
+                .header("Accept", "*/*")
+                .get()
+                .build()
             val response = try { client.newCall(request).execute() } catch (_: IOException) {
                 throw SubscriptionException(SubscriptionFailure.NETWORK)
             }
