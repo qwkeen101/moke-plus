@@ -29,6 +29,28 @@ class NetworkPresentationTest {
         assertEquals("[fe80::1%wlan0]:1080", proxyAddressLabel("[fe80::1%wlan0]", 1080))
     }
 
+    @Test fun `proxies are grouped by category with uncategorized last`() {
+        val a = NetworkEntry(id = "a", name = "a", group = "Work")
+        val b = NetworkEntry(id = "b", name = "b")
+        val c = NetworkEntry(id = "c", name = "c", group = "airport")
+        val d = NetworkEntry(id = "d", name = "d", group = " Work ")
+        assertEquals(listOf("airport" to listOf(c), "Work" to listOf(a, d), "" to listOf(b)), proxyGroups(listOf(a, b, c, d)))
+        assertEquals(listOf(null to listOf(b)), proxyGroups(listOf(b)))
+        assertEquals(emptyList<Pair<String?, List<NetworkEntry>>>(), proxyGroups(emptyList()))
+        assertEquals(listOf("airport", "Work"), proxyGroupNames(listOf(a, b, c, d)))
+    }
+
+    @Test fun `latency sorting puts fast nodes first and failures last`() {
+        val results = mapOf(
+            "slow" to com.briqt.moke.net.NodeLatency.Ok(900),
+            "fast" to com.briqt.moke.net.NodeLatency.Ok(40),
+            "timeout" to com.briqt.moke.net.NodeLatency.Timeout,
+            "down" to com.briqt.moke.net.NodeLatency.Failed("PROXY_UNREACHABLE"),
+        )
+        val order = sortedByLatency(listOf("untested", "down", "timeout", "slow", "fast")) { results[it] }
+        assertEquals(listOf("fast", "slow", "timeout", "down", "untested"), order)
+    }
+
     @Test fun `a new tailnet must be saved before either login method`() {
         assertTrue(tailnetLoginRequiresSave(null, saved))
     }

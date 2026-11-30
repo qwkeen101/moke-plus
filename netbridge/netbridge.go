@@ -8,6 +8,7 @@
 package netbridge
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/briqt/moke/netbridge/internal/codes"
+	"github.com/briqt/moke/netbridge/internal/nodenet"
 	"github.com/briqt/moke/netbridge/internal/tailnet"
 	"tailscale.com/envknob"
 	"tailscale.com/logtail"
@@ -87,7 +90,42 @@ func ReplaceInterfaces(snapshotJSON string) error {
 func StartNode(configJSON string) error { return defaultBridge.startNode(configJSON) }
 
 // StartProxy registers an external proxy: {"id","type","host","port","username","password",...}.
+// For type "vless", "hysteria2" or "trojan" the fields are those of a node (see ParseNodes).
 func StartProxy(configJSON string) error { return defaultBridge.startProxy(configJSON) }
+
+// MeasureLatency measures a VLESS, Hysteria2 or Trojan node end to end: it fetches
+// http://cp.cloudflare.com/generate_204 through the node and returns the
+// milliseconds until the HTTP 204 arrived. The node need not be started; at
+// most 10 tests run at once and the others wait. A timeout fails with TIMEOUT.
+func MeasureLatency(configJSON string, timeoutMillis int) (int, error) {
+	c, err := nodenet.ParseConfig(configJSON)
+	if err != nil {
+		return 0, codes.Boundary("", err, codes.InvalidArgument)
+	}
+	defaultBridge.mu.Lock()
+	c.Roots = defaultBridge.roots
+	defaultBridge.mu.Unlock()
+	timeout := time.Duration(min(max(timeoutMillis, 1000), 60000)) * time.Millisecond
+	elapsed, err := nodenet.MeasureLatency(context.Background(), c, timeout)
+	if err != nil {
+		return 0, codes.Boundary("latency test", err, codes.ProxyRefused, c.Secrets()...)
+	}
+	return max(1, int(elapsed.Milliseconds())), nil
+}
+
+// ParseNodes reads a share link, a list of links, or a subscription body
+// (Base64, plain links, Clash YAML or sing-box JSON). It returns
+// {"nodes":[{"name","type","host","port",...}],"skipped":n}: only VLESS,
+// Hysteria2 and Trojan nodes are returned; nodes of other protocols are counted
+// in skipped. Errors never contain the input.
+func ParseNodes(text string) (string, error) {
+	result, err := nodenet.ParseNodes(text)
+	if err != nil {
+		return "", codes.New(codes.InvalidArgument, err.Error())
+	}
+	data, err := json.Marshal(result)
+	return string(data), err
+}
 
 // Stop stops a node or proxy. It fails with BUSY while connections, relays or peer reads use it.
 func Stop(id string) error { return defaultBridge.stop(id) }

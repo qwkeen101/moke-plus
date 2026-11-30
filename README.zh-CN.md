@@ -16,7 +16,7 @@
 
 - **SSH / mosh**：密码、SSH 密钥（统一管理、本机生成与多格式导入）及 Tailscale SSH 身份认证、主机密钥指纹确认、SSH 跳板机、按主机配置启动命令。
 - **内置 Tailscale**：可在应用内选择可见设备，或使用 Tailscale IP 和 MagicDNS 主机名连接，支持官方与自建控制服务器。用户态客户端不占用系统 VPN。
-- **代理**：支持 HTTP / HTTPS / SOCKS4 / SOCKS5，可按主机选择使用的网络。
+- **代理**：支持 HTTP / HTTPS / SOCKS4 / SOCKS5，以及 VLESS / Hysteria2 / Trojan 节点（手动填写、粘贴分享链接或订阅，支持端到端测速），可按主机选择使用的网络。只影响选了它的连接，不改系统网络。
 - **会话与 tmux**：多会话、后台连接、远端 tmux 会话管理，以及仅监听设备本机回环接口的端口转发。
 - **文件**：SFTP 目录浏览、支持断点续传的上传下载、发送文件路径到终端。
 - **终端**：可自定义底部快捷键与组合键、输入法输入、文本段输入、链接、剪贴板与通知、字体和配色、中英双语界面。
@@ -44,7 +44,7 @@
 
 需要 **Android 11 及以上**、**arm64-v8a** 设备。从 [Releases](https://github.com/briqt/moke/releases) 下载 APK，按系统提示允许安装。发布包使用固定签名，可覆盖升级。应用内默认检查正式版，可在设置中开启包含预览版。
 
-mosh 需要远端安装 `mosh-server`，且 UDP 数据通路可达。经代理使用时，需 SOCKS5 服务端支持 UDP 转发；HTTP、HTTPS 与 SOCKS4 代理不能承载 mosh。SSH 跳板机只承载引导连接，不转发 mosh UDP 数据，目标仍需 UDP 直达。会话能否持续还受网络可用性与 Android 后台限制影响。
+mosh 需要远端安装 `mosh-server`，且 UDP 数据通路可达。经代理使用时，需 SOCKS5 服务端支持 UDP 转发，或使用服务器允许 UDP 的 VLESS、Hysteria2、Trojan 节点；HTTP、HTTPS 与 SOCKS4 代理不能承载 mosh。SSH 跳板机只承载引导连接，不转发 mosh UDP 数据，目标仍需 UDP 直达。会话能否持续还受网络可用性与 Android 后台限制影响。
 
 ## 构建与反馈
 

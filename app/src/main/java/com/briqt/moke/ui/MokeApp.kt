@@ -80,6 +80,9 @@ sealed interface Screen {
 
     /** Keep the opening snapshot: a read failure must not turn an existing editor into a new entry. */
     data class NetworkEdit(val kind: NetworkKind, val entry: NetworkEntry?, val back: Screen) : Screen
+
+    /** 网络 → 订阅（新建或编辑）；同样保留打开时的快照。 */
+    data class SubscriptionEdit(val subscription: com.briqt.moke.data.Subscription?, val back: Screen = Networks) : Screen
     data class KeyEdit(val entry: KeyEntry?, val createMode: KeyCreateMode = KeyCreateMode.GENERATE, val back: Screen = Keys) : Screen
 
     /**
@@ -111,6 +114,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
         syncSummary(ready.settings) ?: androidx.compose.ui.res.stringResource(com.briqt.moke.R.string.menu_sync_off)
     }.orEmpty()
     val networksState by vm.networksState.collectAsState()
+    val subscriptionsState by vm.subscriptionsState.collectAsState()
+    val nodeLatency by vm.latency.collectAsState()
     val keys by vm.keys.collectAsState()
     val keysState by vm.keysState.collectAsState()
     val credentialsUnreadable by vm.credentialsUnreadable.collectAsState()
@@ -283,6 +288,11 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onClose = onClose,
             networkState = networksState,
             onRetryNetworks = vm::retryNetworkReads,
+            subscriptions = (subscriptionsState as? ListState.Ready)?.items.orEmpty(),
+            latency = nodeLatency,
+            onTestLatency = { key, e -> vm.testLatency(listOf(key to e)) },
+            onClearLatency = vm::clearLatency,
+            onParseLink = vm::parseNodes,
         )
     }
     val keyEditor: @Composable (KeyEntry?, KeyCreateMode, (String?) -> Unit) -> Unit = { entry, mode, onClose ->
@@ -303,7 +313,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     LaunchedEffect(openSessionsRequest, screen) {
         val req = openSessionsRequest ?: return@LaunchedEffect
         // Queue notification navigation until editing finishes instead of discarding a draft.
-        if (screen is Screen.Edit || screen is Screen.NetworkEdit || screen is Screen.KeyEdit || screen is Screen.SyncSetup) return@LaunchedEffect
+        if (screen is Screen.Edit || screen is Screen.NetworkEdit || screen is Screen.SubscriptionEdit || screen is Screen.KeyEdit || screen is Screen.SyncSetup) return@LaunchedEffect
         if (screen is Screen.Files) vm.closeFiles()
         val list = vm.sessions.sessions.value
         val target = com.briqt.moke.terminal.BackgroundKeepalive.resolveOpenSessionTarget(
@@ -321,7 +331,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     }
 
     // 系统返回键：二级页回其父；Home 非「连接」分区回「连接」；Home「连接」分区不拦截（退出 app）。
-    val backEnabled = screen !is Screen.Edit && screen !is Screen.NetworkEdit && screen !is Screen.KeyEdit && screen !is Screen.SyncSetup &&
+    val backEnabled = screen !is Screen.Edit && screen !is Screen.NetworkEdit && screen !is Screen.SubscriptionEdit && screen !is Screen.KeyEdit && screen !is Screen.SyncSetup &&
         (screen !is Screen.Home || homeTab != HomeTab.Connections)
     // 打开文件页：断开旧的（若有）并按新主机建连；从终端进时带上会话以取当前目录。
     val openFiles: (Host, String?) -> Unit = { host, sessionId ->
@@ -339,7 +349,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             is Screen.Keys -> { screen = Screen.Home; homeTab = HomeTab.Settings }
             is Screen.Sync -> { screen = Screen.Home; homeTab = HomeTab.Settings }
             is Screen.SyncBackup -> screen = Screen.Sync
-            is Screen.NetworkEdit, is Screen.Edit, is Screen.KeyEdit, is Screen.SyncSetup -> Unit // Their editor shell owns every leave request.
+            is Screen.NetworkEdit, is Screen.SubscriptionEdit, is Screen.Edit, is Screen.KeyEdit, is Screen.SyncSetup -> Unit // Their editor shell owns every leave request.
             is Screen.Terminal -> screen = Screen.Home
             // 从终端进来的回终端，从连接列表进来的回列表；离开即断开那条 SFTP 连接。
             is Screen.Files -> {
@@ -458,7 +468,29 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onBack = { screen = Screen.Home; homeTab = HomeTab.Settings },
             networkState = networksState,
             onRetry = vm::retryNetworkReads,
+            subscriptions = subscriptionsState,
+            latency = nodeLatency,
+            onTestLatency = { list -> vm.testLatency(list.map { it.id to it }) },
+            onAddSubscription = { screen = Screen.SubscriptionEdit(null) },
+            onOpenSubscription = { sub -> screen = Screen.SubscriptionEdit(sub) },
         )
+
+        is Screen.SubscriptionEdit -> key(s.subscription?.id ?: "new-subscription") {
+            SubscriptionEditScreen(
+                initial = s.subscription,
+                subscriptionState = subscriptionsState,
+                networks = networks,
+                latency = nodeLatency,
+                onFetch = vm::fetchSubscription,
+                onSave = vm::saveSubscription,
+                onUpdate = vm::updateSubscription,
+                onDelete = vm::deleteSubscription,
+                onTestLatency = vm::testLatency,
+                onClearLatency = vm::clearLatency,
+                onClose = { if (screen == s) returnTo(s.back) },
+                onRetry = vm::retryNetworkReads,
+            )
+        }
 
         is Screen.Sync -> SyncScreen(
             state = syncSettings,

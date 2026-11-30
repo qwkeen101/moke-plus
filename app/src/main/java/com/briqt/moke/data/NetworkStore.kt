@@ -41,6 +41,86 @@ class NetworkStore internal constructor(
         if (d.unreadable) ListState.Unreadable else ListState.Ready(parseNetworks(d.json))
     }
 
+    /** 节点订阅：与网络列表同一个 DataStore，二者在同一个事务里改。 */
+    private val subscriptionsKey = stringPreferencesKey("subscriptions_json")
+    val subscriptions: Flow<ListState<Subscription>> = reads.flatMapLatest {
+        dataStore.data.map { decode(it[subscriptionsKey]) }
+            .catch { emit(DecodedHosts("[]", true)) }
+    }.flowOn(Dispatchers.IO).map { d ->
+        if (d.unreadable) ListState.Unreadable else ListState.Ready(parseSubscriptions(d.json))
+    }
+
+    /** 一次读改写：网络与订阅都可读才执行；[block] 改了哪份就只重写哪份，加密失败不写任何东西。 */
+    private class Txn(var networks: List<NetworkEntry>, var subscriptions: List<Subscription>)
+
+    private suspend fun <T> transact(block: (Txn) -> StoreResult<T>): StoreResult<T> = withContext(Dispatchers.IO) {
+        try {
+            var result: StoreResult<T> = StoreResult.Failed(StoreFailure.UNREADABLE)
+            dataStore.edit { prefs ->
+                val networks = decode(prefs[key])
+                val subscriptions = decode(prefs[subscriptionsKey])
+                if (networks.unreadable || subscriptions.unreadable) return@edit
+                val before = Txn(parseNetworks(networks.json), parseSubscriptions(subscriptions.json))
+                val txn = Txn(before.networks, before.subscriptions)
+                val outcome = block(txn)
+                if (outcome is StoreResult.Failed) { result = outcome; return@edit }
+                val encodedNetworks = if (txn.networks == before.networks) null
+                    else encodeNetworks(txn.networks, encrypt) ?: run { result = StoreResult.Failed(StoreFailure.ENCRYPTION); return@edit }
+                val encodedSubscriptions = if (txn.subscriptions == before.subscriptions) null
+                    else encodeSubscriptions(txn.subscriptions, encrypt) ?: run { result = StoreResult.Failed(StoreFailure.ENCRYPTION); return@edit }
+                encodedNetworks?.let { prefs[key] = it }
+                encodedSubscriptions?.let { prefs[subscriptionsKey] = it }
+                result = outcome
+            }
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            StoreResult.Failed(StoreFailure.IO)
+        }
+    }
+
+    /**
+     * 保存订阅本身；[nodes] 非空时一并合并获取到的节点（只新增 [addKeys] 里的，其余规则见 [mergeSubscription]）。
+     * 合并时 [Subscription.updatedAt] 取 [fetchedAt]。
+     */
+    suspend fun commitSubscription(
+        subscription: Subscription,
+        editing: Boolean,
+        nodes: List<SubscriptionNode>? = null,
+        addKeys: Set<String> = emptySet(),
+        fetchedAt: Long = 0L,
+    ): StoreResult<Pair<Subscription, SubscriptionMerge?>> = transact { txn ->
+        val entry = if (nodes != null) subscription.copy(updatedAt = fetchedAt) else {
+            subscription.copy(updatedAt = txn.subscriptions.firstOrNull { it.id == subscription.id }?.updatedAt ?: subscription.updatedAt)
+        }
+        when (val prepared = prepareSubscriptionEdit(txn.subscriptions, entry, editing)) {
+            is StoreResult.Failed -> prepared
+            is StoreResult.Saved -> {
+                txn.subscriptions = prepared.value.items
+                val merge = nodes?.let { mergeSubscription(txn.networks, prepared.value.saved, it, addKeys) }
+                merge?.let { txn.networks = it.items }
+                StoreResult.Saved(prepared.value.saved to merge)
+            }
+        }
+    }
+
+    /** 更新订阅：只刷新已保存的节点，消失的做标记；不新增任何节点。 */
+    suspend fun refreshSubscription(id: String, nodes: List<SubscriptionNode>, fetchedAt: Long): StoreResult<SubscriptionMerge> = transact { txn ->
+        val subscription = txn.subscriptions.firstOrNull { it.id == id } ?: return@transact StoreResult.Failed(StoreFailure.MISSING)
+        val merge = mergeSubscription(txn.networks, subscription, nodes)
+        txn.networks = merge.items
+        txn.subscriptions = txn.subscriptions.map { if (it.id == id) it.copy(updatedAt = fetchedAt) else it }
+        StoreResult.Saved(merge)
+    }
+
+    /** 删除订阅；它的节点保留为独立代理。 */
+    suspend fun removeSubscription(id: String): StoreResult<Unit> = transact { txn ->
+        txn.subscriptions = txn.subscriptions.filterNot { it.id == id }
+        txn.networks = detachSubscription(txn.networks, id)
+        StoreResult.Saved(Unit)
+    }
+
     fun refresh() { reads.update { it + 1 } }
     private fun decode(raw: String?): DecodedHosts = decodeHosts(raw, decrypt)
 

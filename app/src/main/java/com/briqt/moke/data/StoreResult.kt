@@ -39,7 +39,7 @@ internal fun prepareNetworkEdit(
 
 internal fun proxyConnectionChanged(a: NetworkEntry, b: NetworkEntry): Boolean =
     a.proxyType != b.proxyType || a.proxyHost != b.proxyHost || a.proxyPort != b.proxyPort ||
-        a.username != b.username || a.password != b.password || a.extraCaPem != b.extraCaPem
+        a.username != b.username || a.password != b.password || a.extraCaPem != b.extraCaPem || a.node != b.node
 
 /** Fields captured by a connection that must still match before it may remember a tmux session. */
 internal fun sameTmuxTarget(a: Host, b: Host): Boolean =

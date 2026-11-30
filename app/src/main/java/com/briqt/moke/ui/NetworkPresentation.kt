@@ -2,6 +2,8 @@ package com.briqt.moke.ui
 
 import com.briqt.moke.R
 import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.net.NodeLatency
+import com.briqt.moke.net.sortKey
 
 internal data class HostKeyTargetLabel(val address: String, val networkName: String?)
 
@@ -17,6 +19,25 @@ internal fun proxyAddressLabel(host: String, port: Int): String {
     val displayHost = if (':' in host && !(host.startsWith('[') && host.endsWith(']'))) "[$host]" else host
     return "$displayHost:$port"
 }
+
+/**
+ * 代理列表按分类分组：没有任何分类时只有一组（键为 null，不显示组名）；
+ * 否则按分类名排序，未分类的（键为 ""）放最后。组内保持保存顺序。
+ */
+internal fun proxyGroups(proxies: List<NetworkEntry>): List<Pair<String?, List<NetworkEntry>>> {
+    if (proxies.all { it.group.isBlank() }) return if (proxies.isEmpty()) emptyList() else listOf(null to proxies)
+    val groups = proxies.groupBy { it.group.trim() }
+    val named = groups.keys.filter { it.isNotEmpty() }.sortedWith(String.CASE_INSENSITIVE_ORDER)
+    return named.map { it to groups.getValue(it) } + listOfNotNull(groups[""]?.let { "" to it })
+}
+
+/** 按延迟排序：快的在前，超时、不可达、未测的依次在后；同类保持原顺序。 */
+internal fun <T> sortedByLatency(items: List<T>, latency: (T) -> NodeLatency?): List<T> =
+    items.sortedBy { latency(it).sortKey() }
+
+/** 代理列表里已在用的分类，供编辑时选。 */
+internal fun proxyGroupNames(entries: List<NetworkEntry>): List<String> =
+    entries.map { it.group.trim() }.filter { it.isNotEmpty() }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
 
 /** Auth keys and login-method choices are transient, not persisted network configuration. */
 internal fun tailnetLoginRequiresSave(saved: NetworkEntry?, draft: NetworkEntry): Boolean =

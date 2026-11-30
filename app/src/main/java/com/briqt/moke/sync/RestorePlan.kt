@@ -261,7 +261,9 @@ object RestorePlanner {
             if (target != null) {
                 val merged = when (f.kind) {
                     NetworkKind.TAILSCALE -> target.copy(name = f.name, controlUrl = f.controlUrl)
-                    NetworkKind.PROXY -> f.copy(id = target.id, revision = target.revision)
+                    // A restored proxy keeps this device's subscription link (backups carry none).
+                    NetworkKind.PROXY -> f.copy(id = target.id, revision = target.revision, subscriptionId = target.subscriptionId,
+                        subscriptionKey = target.subscriptionKey, stale = target.stale)
                 }
                 if (f.kind == NetworkKind.TAILSCALE && target.controlUrl != f.controlUrl) reset += target
                 if (!SyncBundle.sameSyncedNetwork(target, merged)) updated += merged

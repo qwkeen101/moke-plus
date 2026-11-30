@@ -61,11 +61,11 @@ Redistribution must meet the license and corresponding-source obligations in [TH
 
 ```bash
 ./gradlew testDebugUnitTest lintDebug
-(cd netbridge && go test -race -count=1 ./...)
+(cd netbridge && go test -race -count=1 -tags with_utls ./...)
 bash scripts/test-verify-netbridge.sh
 ```
 
-The unqualified Gradle tasks cover all modules. Go race tests require a host C compiler. Optional real-mosh relay interoperability tests also require `mosh-server`, `mosh-client` and `script` on `PATH`:
+The `with_utls` tag enables uTLS fingerprints and VLESS Reality in `internal/nodenet`; `scripts/build-netbridge.sh` builds the AAR with the same tag. The unqualified Gradle tasks cover all modules. Go race tests require a host C compiler. Optional real-mosh relay interoperability tests also require `mosh-server`, `mosh-client` and `script` on `PATH`:
 
 ```bash
 (cd netbridge && go test -race -count=1 -tags moshlab ./internal/relay)

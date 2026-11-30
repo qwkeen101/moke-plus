@@ -50,14 +50,20 @@
 | [sshj](https://github.com/hierynomus/sshj) | Apache-2.0 | SSH 传输 |
 | [Bouncy Castle](https://www.bouncycastle.org/)（`bcprov-jdk18on`、`bcpkix-jdk18on`） | MIT-style（Bouncy Castle License） | 加密算法 |
 | [SLF4J](https://www.slf4j.org/)（`slf4j-api`） | MIT | 日志接口 |
-| [OkHttp](https://github.com/square/okhttp)（含 Okio） | Apache-2.0 | WebDAV 同步的 HTTP 客户端 |
+| [OkHttp](https://github.com/square/okhttp)（含 Okio） | Apache-2.0 | WebDAV 同步与获取节点订阅的 HTTP 客户端 |
 | [Tailscale](https://github.com/tailscale/tailscale)（`tailscale.com`） | BSD-3-Clause | 用户态 tailnet 节点 |
 | [ProtonMail/go-crypto](https://github.com/ProtonMail/go-crypto) | BSD-3-Clause | mosh 中继 AES-OCB 认证 |
+| [sing-box](https://github.com/SagerNet/sing-box)（作为库使用 TLS、uTLS / Reality、V2Ray 传输与 Trojan 客户端） | GPL-3.0-or-later | VLESS / Hysteria2 / Trojan 节点代理 |
+| [sing](https://github.com/SagerNet/sing)、[sing-vmess](https://github.com/SagerNet/sing-vmess)（VLESS / XUDP）、[sing-quic](https://github.com/SagerNet/sing-quic)（Hysteria2） | GPL-3.0-or-later | 节点协议客户端 |
+| [sagernet/quic-go](https://github.com/SagerNet/quic-go)（quic-go 的分支） | MIT | Hysteria2 的 QUIC |
+| [metacubex/utls](https://github.com/MetaCubeX/utls)（uTLS 的分支） | BSD-3-Clause | TLS 指纹与 Reality |
+| [sagernet/ws](https://github.com/SagerNet/ws)、[sagernet/smux](https://github.com/SagerNet/smux) | MIT | WebSocket 传输、多路复用 |
+| [go-yaml/yaml](https://github.com/go-yaml/yaml)（`gopkg.in/yaml.v3`） | MIT 与 Apache-2.0 | 解析 Clash YAML 订阅 |
 | Go 运行时与 `golang.org/x/*` | BSD-3-Clause | 网络桥接 |
 | AndroidX / Jetpack Compose / Material3（含 AndroidX Browser） | Apache-2.0 | Android 界面与浏览器登录 |
 | Kotlin 标准库与协程 | Apache-2.0 | 语言运行时 |
 
-Android 依赖版本见 `gradle/libs.versions.toml`；Go 依赖的选定版本见 `netbridge/go.mod`，校验值见 `netbridge/go.sum`。其他 Go 模块保留各自许可，例如 `github.com/tailscale/wireguard-go` 为 MIT、`gvisor.dev/gvisor` 为 Apache-2.0。
+Android 依赖版本见 `gradle/libs.versions.toml`；Go 依赖的选定版本见 `netbridge/go.mod`，校验值见 `netbridge/go.sum`。其他 Go 模块保留各自许可，例如 `github.com/tailscale/wireguard-go` 为 MIT、`gvisor.dev/gvisor` 为 Apache-2.0。sing-box 系列为 GPL-3.0-or-later，与本项目的 GPL-3.0-or-later 兼容；分发 APK 时须一并提供对应源码。
 
 ## mosh native 与分发义务
 

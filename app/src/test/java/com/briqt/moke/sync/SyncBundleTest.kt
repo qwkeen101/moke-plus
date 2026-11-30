@@ -189,4 +189,18 @@ class SyncBundleTest {
         assertEquals(1, secondKeys.result.size)
         assertTrue(secondKeys.diff.isEmpty)
     }
+
+    @Test
+    fun `nodes are backed up with their settings but without this device's subscription link`() {
+        val node = NetworkEntry(id = "n3", name = "HK", kind = NetworkKind.PROXY, revision = 2, proxyType = ProxyType.VLESS,
+            proxyHost = "v.example", proxyPort = 443, group = "Airport", subscriptionId = "s1", subscriptionKey = "HK", stale = true,
+            node = com.briqt.moke.data.NodeSettings(uuid = "b831381d-6324-4d53-ad4f-8cda48b30811", tls = true, transport = "ws", path = "/ws"))
+        val exported = SyncBundle.exportNetwork(node)
+        for (key in listOf("revision", "subscriptionId", "subscriptionKey", "stale")) assertFalse(key, exported.has(key))
+        val back = SyncBundle.decode(bundle().copy(networks = listOf(node)).encode()).networks.single()
+        assertEquals(node.node, back.node)
+        assertEquals("Airport", back.group)
+        assertEquals("", back.subscriptionId)
+        assertTrue(SyncBundle.sameSyncedNetwork(node, back))
+    }
 }

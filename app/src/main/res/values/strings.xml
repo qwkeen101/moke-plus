@@ -521,7 +521,7 @@
     <string name="section_tailscale">Tailscale</string>
     <string name="section_proxy">Proxies</string>
     <string name="tailscale_empty">Connect to hosts in your tailnet without using the system VPN slot.</string>
-    <string name="proxy_empty">Reach hosts through a SOCKS or HTTP proxy.</string>
+    <string name="proxy_empty">Reach hosts through a SOCKS, HTTP, VLESS, Hysteria2 or Trojan proxy. Only connections that select it are affected.</string>
     <string name="add_tailnet">Add Tailscale</string>
     <string name="add_proxy">Add proxy</string>
     <string name="tailnet_limit">Up to %1$d Tailscale networks.</string>
@@ -564,7 +564,7 @@
     <string name="proxy_http_plaintext_note">The username and password are sent to the proxy in plain text.</string>
     <string name="field_extra_ca">Extra certificate (optional)</string>
     <string name="extra_ca_hint">PEM format. Only needed if the system doesn\'t trust the proxy certificate.</string>
-    <string name="proxy_no_udp_note">This type can\'t carry mosh. Use a SOCKS5 proxy with UDP support, or switch to SSH.</string>
+    <string name="proxy_no_udp_note">This type can\'t carry mosh. Use a SOCKS5 proxy with UDP support or a VLESS, Hysteria2 or Trojan node, or switch to SSH.</string>
     <plurals name="proxy_no_udp_mosh_hosts">
         <item quantity="one">%1$d mosh host uses this proxy and won\'t connect with this type.</item>
         <item quantity="other">%1$d mosh hosts use this proxy and won\'t connect with this type.</item>
@@ -592,7 +592,7 @@
     <string name="network_missing_option">Deleted network</string>
     <string name="network_missing_error">The selected network was deleted. Choose another.</string>
     <string name="network_via_jump">Connects through the jump host “%1$s”, using its network (%2$s).</string>
-    <string name="mosh_needs_udp_network">“%1$s” can\'t carry mosh. Use a SOCKS5 proxy with UDP support, or switch to SSH.</string>
+    <string name="mosh_needs_udp_network">“%1$s” can\'t carry mosh. Use a SOCKS5 proxy with UDP support or a VLESS, Hysteria2 or Trojan node, or switch to SSH.</string>
     <string name="badge_network_deleted">Network deleted</string>
     <string name="badge_jump_deleted">Jump host deleted</string>
     <string name="preflight_login_title">Log in to “%1$s”</string>

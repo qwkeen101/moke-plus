@@ -40,7 +40,8 @@ jobs:
 
       - name: Go tests
         working-directory: netbridge
-        run: go test -race -count=1 ./...
+        # with_utls: uTLS fingerprints and VLESS Reality (internal/nodenet); the AAR is built with the same tag.
+        run: go test -race -count=1 -tags with_utls ./...
 
       - name: Install NDK r30
         run: sdkmanager --install "ndk;30.0.16248370"

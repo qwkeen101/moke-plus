@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,10 +62,14 @@ import com.briqt.moke.data.ListState
 import com.briqt.moke.data.MAX_TAILNET_ENTRIES
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
+import com.briqt.moke.data.NodeSettings
 import com.briqt.moke.data.ProxyType
 import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
+import com.briqt.moke.data.Subscription
+import com.briqt.moke.data.uniqueNetworkName
 import com.briqt.moke.net.NetworkManager
+import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.ui.theme.MokeDimens
 import com.briqt.moke.ui.theme.MokeMono
 import com.briqt.moke.ui.theme.MokeShapes
@@ -76,6 +81,12 @@ import kotlinx.coroutines.ensureActive
 
 // Compatibility alias; the data transaction owns the single limit.
 const val MAX_TAILNETS = MAX_TAILNET_ENTRIES
+
+/** 编辑页「粘贴链接 → 解析」的结果。 */
+private sealed interface LinkOutcome {
+    data class Filled(val name: String, val total: Int, val skipped: Int) : LinkOutcome
+    data class Error(val message: String) : LinkOutcome
+}
 
 enum class TailnetPhase { CHECKING, NOT_LOGGED_IN, CONNECTING, WAITING_BROWSER, WAITING_APPROVAL, EXPIRED, LOGGED_IN, ACTIVE }
 
@@ -132,6 +143,9 @@ fun proxyTypeLabel(t: ProxyType): String = when (t) {
     ProxyType.SOCKS4 -> "SOCKS4"
     ProxyType.HTTP -> "HTTP"
     ProxyType.HTTPS -> "HTTPS"
+    ProxyType.VLESS -> "VLESS"
+    ProxyType.HYSTERIA2 -> "Hysteria2"
+    ProxyType.TROJAN -> "Trojan"
 }
 
 /** Authorization URLs go only to the browser, never to logs or the clipboard. */
@@ -169,8 +183,14 @@ fun NetworksScreen(
     onBack: () -> Unit,
     networkState: ListState<NetworkEntry> = ListState.Ready(networks),
     onRetry: () -> Unit = {},
+    subscriptions: ListState<Subscription> = ListState.Ready(emptyList()),
+    latency: Map<String, NodeLatency> = emptyMap(),
+    onTestLatency: (List<NetworkEntry>) -> Unit = {},
+    onAddSubscription: () -> Unit = {},
+    onOpenSubscription: (Subscription) -> Unit = {},
 ) {
     DisposableEffect(Unit) { onWatch(true); onDispose { onWatch(false) } }
+    var sortByLatency by rememberSaveable { mutableStateOf(false) }
     val entries = (networkState as? ListState.Ready)?.items.orEmpty()
     val tailnets = entries.filter { it.kind == NetworkKind.TAILSCALE }
     val proxies = entries.filter { it.kind == NetworkKind.PROXY }
@@ -197,9 +217,41 @@ fun NetworksScreen(
                     }
                     NetworkSectionHeader(stringResource(R.string.section_proxy), stringResource(R.string.add_proxy), { onAdd(NetworkKind.PROXY) })
                     if (proxies.isEmpty()) EmptyHint(stringResource(R.string.proxy_empty))
-                    proxies.forEach { e ->
-                        val leases = live.leases[e.id] ?: 0
-                        NetworkCard(e, if (leases > 0) activeLabel(leases) else null, MaterialTheme.extra.ok) { onOpen(e) }
+                    val nodes = proxies.filter { it.isNode }
+                    if (nodes.isNotEmpty()) LatencyToolbar(
+                        testing = nodes.any { latency[it.id] == NodeLatency.Testing },
+                        sortByLatency = sortByLatency,
+                        onSort = { sortByLatency = it },
+                        onTestAll = { onTestLatency(nodes) },
+                    )
+                    val subscriptionList = (subscriptions as? ListState.Ready)?.items.orEmpty()
+                    val subscriptionNames = subscriptionList.associate { it.id to it.name }
+                    proxyGroups(proxies).forEach { (group, items) ->
+                        if (group != null) GroupLabel(group.ifEmpty { stringResource(R.string.proxy_group_none) })
+                        val ordered = if (sortByLatency) sortedByLatency(items) { latency[it.id] } else items
+                        ordered.forEach { e ->
+                            val leases = live.leases[e.id] ?: 0
+                            NetworkCard(
+                                e, if (leases > 0) activeLabel(leases) else null, MaterialTheme.extra.ok,
+                                note = subscriptionNames[e.subscriptionId]?.let { stringResource(R.string.proxy_from_subscription, it) },
+                                stale = e.stale,
+                                latency = latency[e.id],
+                                onTest = if (e.isNode) ({ onTestLatency(listOf(e)) }) else null,
+                            ) { onOpen(e) }
+                        }
+                    }
+                    NetworkSectionHeader(stringResource(R.string.section_subscriptions), stringResource(R.string.add_subscription), onAddSubscription,
+                        subscriptions is ListState.Ready)
+                    when (subscriptions) {
+                        ListState.Loading -> Unit
+                        ListState.Unreadable -> InfoNote(stringResource(R.string.subscriptions_unreadable), error = true)
+                        is ListState.Ready -> {
+                            if (subscriptionList.isEmpty()) EmptyHint(stringResource(R.string.subscription_empty))
+                            subscriptionList.forEach { s ->
+                                val owned = proxies.filter { it.subscriptionId == s.id }
+                                SubscriptionCard(s, owned.size, owned.count { it.stale }) { onOpenSubscription(s) }
+                            }
+                        }
                     }
                 }
             }
@@ -230,15 +282,48 @@ private fun EmptyHint(text: String) {
 }
 
 @Composable
-private fun NetworkCard(e: NetworkEntry, status: String?, statusColor: Color, onClick: () -> Unit) {
+private fun NetworkCard(
+    e: NetworkEntry,
+    status: String?,
+    statusColor: Color,
+    note: String? = null,
+    stale: Boolean = false,
+    latency: NodeLatency? = null,
+    onTest: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick), shape = MokeShapes.card,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(e.name, fontWeight = FontWeight.SemiBold)
                 Text(networkSubtitle(e), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontFamily = if (e.kind == NetworkKind.PROXY) MokeMono else null)
-                if (status != null) MokeBadge(status, statusColor)
+                if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (status != null || stale) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (status != null) MokeBadge(status, statusColor)
+                    if (stale) MokeBadge(stringResource(R.string.node_stale), MaterialTheme.colorScheme.error)
+                }
+            }
+            if (onTest != null) LatencyButton(latency, onTest)
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp))
+        }
+    }
+}
+
+@Composable
+private fun SubscriptionCard(s: Subscription, saved: Int, stale: Int, onClick: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick), shape = MokeShapes.card,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(s.name, fontWeight = FontWeight.SemiBold)
+                val updated = if (s.updatedAt > 0) stringResource(R.string.subscription_updated_at, shortDateTime(s.updatedAt))
+                    else stringResource(R.string.subscription_never_updated)
+                Text(stringResource(R.string.subscription_saved_nodes, saved) + " · " + updated,
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (stale > 0) MokeBadge(stringResource(R.string.subscription_stale_count, stale), MaterialTheme.colorScheme.error)
             }
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp))
@@ -267,10 +352,17 @@ fun NetworkEditScreen(
     onClose: (savedId: String?) -> Unit,
     networkState: ListState<NetworkEntry> = ListState.Ready(networks),
     onRetryNetworks: () -> Unit = {},
+    subscriptions: List<Subscription> = emptyList(),
+    latency: Map<String, NodeLatency> = emptyMap(),
+    onTestLatency: (String, NetworkEntry) -> Unit = { _, _ -> },
+    onClearLatency: (String) -> Unit = {},
+    onParseLink: suspend (String) -> MokeViewModel.NodeParse = { MokeViewModel.NodeParse.Failed("") },
 ) {
     DisposableEffect(Unit) { onWatch(true); onDispose { onWatch(false) } }
     val base = remember { initial ?: NetworkEntry(kind = kind) }
     val id = base.id
+    val draftLatencyKey = "draft:$id"
+    DisposableEffect(id) { onDispose { onClearLatency(draftLatencyKey) } }
     var savedEntry by remember(id) { mutableStateOf(initial) }
     var name by remember(id) { mutableStateOf(base.name) }
     var official by remember(id) { mutableStateOf(base.kind != NetworkKind.TAILSCALE || base.isOfficialControl) }
@@ -286,6 +378,32 @@ fun NetworkEditScreen(
     var password by remember(id) { mutableStateOf(base.password) }
     var showPassword by remember(id) { mutableStateOf(false) }
     var extraCa by remember(id) { mutableStateOf(base.extraCaPem) }
+    // VLESS / Hysteria2 / Trojan
+    val node0 = base.node
+    var group by remember(id) { mutableStateOf(base.group) }
+    var uuid by remember(id) { mutableStateOf(node0.uuid) }
+    var security by remember(id) { mutableStateOf(nodeSecurityOf(base)) }
+    var vision by remember(id) { mutableStateOf(node0.flow.isNotEmpty()) }
+    var sni by remember(id) { mutableStateOf(node0.sni) }
+    var insecure by remember(id) { mutableStateOf(node0.insecure) }
+    var alpn by remember(id) { mutableStateOf(node0.alpn.joinToString(",")) }
+    var fingerprint by remember(id) { mutableStateOf(node0.fingerprint) }
+    var realityKey by remember(id) { mutableStateOf(node0.realityPublicKey) }
+    var shortId by remember(id) { mutableStateOf(node0.realityShortId) }
+    var transport by remember(id) { mutableStateOf(node0.transport.ifEmpty { NodeTransport.TCP }) }
+    var path by remember(id) { mutableStateOf(node0.path) }
+    var transportHost by remember(id) { mutableStateOf(node0.transportHost) }
+    var serviceName by remember(id) { mutableStateOf(node0.serviceName) }
+    var obfs by remember(id) { mutableStateOf(node0.obfs.isNotEmpty() || node0.obfsPassword.isNotEmpty()) }
+    var obfsPassword by remember(id) { mutableStateOf(node0.obfsPassword) }
+    var hopPorts by remember(id) { mutableStateOf(node0.ports) }
+    var hopInterval by remember(id) { mutableStateOf(node0.hopInterval.takeIf { it > 0 }?.toString().orEmpty()) }
+    var pin by remember(id) { mutableStateOf(node0.pinSha256) }
+    var upMbps by remember(id) { mutableStateOf(node0.upMbps.takeIf { it > 0 }?.toString().orEmpty()) }
+    var downMbps by remember(id) { mutableStateOf(node0.downMbps.takeIf { it > 0 }?.toString().orEmpty()) }
+    var link by remember(id) { mutableStateOf("") }
+    var linkOutcome by remember(id) { mutableStateOf<LinkOutcome?>(null) }
+    var parsing by remember(id) { mutableStateOf(false) }
     var confirmDelete by remember(id) { mutableStateOf(false) }
     var confirmLogout by remember(id) { mutableStateOf(false) }
     var submitted by remember(id) { mutableStateOf(false) }
@@ -294,7 +412,7 @@ fun NetworkEditScreen(
     var failure by remember(id) { mutableStateOf<StoreFailure?>(null) }
     var actionFailure by remember(id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val targets = remember(id) { List(10) { EditorTarget() } }
+    val targets = remember(id) { List(23) { EditorTarget() } }
     val entries = (networkState as? ListState.Ready)?.items.orEmpty()
     val atLimit = savedEntry == null && kind == NetworkKind.TAILSCALE && entries.count { it.kind == NetworkKind.TAILSCALE } >= MAX_TAILNET_ENTRIES
     val nameError = when {
@@ -307,21 +425,143 @@ fun NetworkEditScreen(
     val hostError = if (kind == NetworkKind.PROXY && !FormValidation.proxyHost(proxyHost)) stringResource(R.string.form_host_invalid) else null
     val portValue = FormValidation.port(proxyPort)
     val portError = if (kind == NetworkKind.PROXY && portValue == null) stringResource(R.string.form_port_invalid) else null
-    val userError = if (kind == NetworkKind.PROXY && !FormValidation.proxyCredential(username, proxyType, true)) stringResource(R.string.proxy_username_invalid) else null
-    val passwordError = if (kind == NetworkKind.PROXY && proxyType != ProxyType.SOCKS4 && !FormValidation.proxyCredential(password, proxyType, false)) stringResource(R.string.proxy_password_invalid) else null
+    val isNode = kind == NetworkKind.PROXY && proxyType.isNode
+    val vless = isNode && proxyType == ProxyType.VLESS
+    val hy2 = isNode && proxyType == ProxyType.HYSTERIA2
+    val streamTls = isNode && !hy2 && security != NodeSecurity.NONE
+    val reality = vless && security == NodeSecurity.REALITY
+    val pathTransport = isNode && !hy2 && transport in listOf(NodeTransport.WS, NodeTransport.HTTP_UPGRADE, NodeTransport.HTTP2)
+    val userError = if (kind == NetworkKind.PROXY && !isNode && !FormValidation.proxyCredential(username, proxyType, true)) stringResource(R.string.proxy_username_invalid) else null
+    val passwordError = when {
+        kind != NetworkKind.PROXY || proxyType == ProxyType.SOCKS4 || proxyType == ProxyType.VLESS -> null
+        isNode -> if (FormValidation.nodePassword(password)) null else stringResource(R.string.node_password_invalid)
+        else -> if (FormValidation.proxyCredential(password, proxyType, false)) null else stringResource(R.string.proxy_password_invalid)
+    }
+    val uuidError = if (vless && !FormValidation.nodeUuid(uuid)) stringResource(R.string.node_uuid_invalid) else null
+    val realityKeyError = if (reality && !FormValidation.realityPublicKey(realityKey)) stringResource(R.string.node_reality_key_invalid) else null
+    val shortIdError = if (reality && !FormValidation.realityShortId(shortId)) stringResource(R.string.node_short_id_invalid) else null
+    val sniError = if ((streamTls || hy2) && !FormValidation.serverName(sni)) stringResource(R.string.node_sni_invalid) else null
+    val obfsError = if (hy2 && obfs && !FormValidation.nodePassword(obfsPassword)) stringResource(R.string.node_obfs_password_invalid) else null
+    val hopPortsError = if (hy2 && !FormValidation.hopPorts(hopPorts)) stringResource(R.string.node_ports_invalid) else null
+    val hopIntervalError = if (hy2 && hopPorts.isNotBlank() && !FormValidation.hopInterval(hopInterval)) stringResource(R.string.node_hop_interval_invalid) else null
+    val pinError = if (hy2 && !FormValidation.certificatePin(pin)) stringResource(R.string.node_pin_invalid) else null
+    val upError = if (hy2 && !FormValidation.mbps(upMbps)) stringResource(R.string.node_mbps_invalid) else null
+    val downError = if (hy2 && !FormValidation.mbps(downMbps)) stringResource(R.string.node_mbps_invalid) else null
+    val alpnError = if ((streamTls || hy2) && !FormValidation.alpn(alpn)) stringResource(R.string.node_alpn_invalid) else null
+    val transportHostError = if (pathTransport && !FormValidation.splitList(transportHost).all(FormValidation::serverName)) stringResource(R.string.node_transport_host_invalid) else null
     val caValid = remember(extraCa, proxyType, kind) { kind != NetworkKind.PROXY || proxyType != ProxyType.HTTPS || FormValidation.extraCa(extraCa) }
     val caError = if (!caValid) stringResource(R.string.extra_ca_invalid) else null
     val authError = if (authKey.isBlank() || !FormValidation.authKey(authKey)) stringResource(R.string.auth_key_invalid) else null
-    val errors = listOf(nameError, urlError, deviceError, hostError, portError, userError, passwordError, caError)
-    fun rawDraft() = listOf(name, official, controlUrl, deviceName, proxyType, proxyHost, proxyPort, username, password, extraCa, authKey)
+    // Positions are editor target indexes: 8 is the auth key and 9 the page notice, so node fields start at 10.
+    val errors = listOf(nameError, urlError, deviceError, hostError, portError, userError, passwordError, caError, null, null,
+        uuidError, realityKeyError, shortIdError, sniError, obfsError, hopPortsError, hopIntervalError, pinError, upError, downError,
+        alpnError, transportHostError)
+    fun rawDraft() = listOf(name, official, controlUrl, deviceName, proxyType, proxyHost, proxyPort, username, password, extraCa, authKey,
+        group, uuid, security, vision, sni, insecure, alpn, fingerprint, realityKey, shortId, transport, path, transportHost, serviceName,
+        obfs, obfsPassword, hopPorts, hopInterval, pin, upMbps, downMbps)
+    fun nodeDraft(): NodeSettings = when (proxyType) {
+        ProxyType.VLESS, ProxyType.TROJAN -> {
+            val tlsOn = security != NodeSecurity.NONE
+            val isReality = proxyType == ProxyType.VLESS && security == NodeSecurity.REALITY
+            val withPath = transport in listOf(NodeTransport.WS, NodeTransport.HTTP_UPGRADE, NodeTransport.HTTP2)
+            NodeSettings(
+                uuid = if (proxyType == ProxyType.VLESS) uuid.trim() else "",
+                flow = if (proxyType == ProxyType.VLESS && vision && tlsOn && transport == NodeTransport.TCP) FLOW_VISION else "",
+                tls = tlsOn,
+                sni = if (tlsOn) sni.trim() else "",
+                insecure = tlsOn && !isReality && insecure,
+                alpn = if (tlsOn) FormValidation.splitList(alpn) else emptyList(),
+                fingerprint = if (tlsOn) fingerprint else "",
+                realityPublicKey = if (isReality) realityKey.trim() else "",
+                realityShortId = if (isReality) shortId.trim().lowercase() else "",
+                transport = transport,
+                path = if (withPath) path.trim() else "",
+                transportHost = if (withPath) FormValidation.splitList(transportHost).joinToString(",") else "",
+                serviceName = if (transport == NodeTransport.GRPC) serviceName.trim() else "",
+            )
+        }
+        ProxyType.HYSTERIA2 -> NodeSettings(
+            tls = true,
+            sni = sni.trim(),
+            insecure = insecure,
+            alpn = FormValidation.splitList(alpn),
+            obfs = if (obfs) OBFS_SALAMANDER else "",
+            obfsPassword = if (obfs) obfsPassword else "",
+            ports = hopPorts.trim().replace(" ", ""),
+            hopInterval = if (hopPorts.isBlank()) 0 else hopInterval.trim().toIntOrNull() ?: 0,
+            pinSha256 = pin.trim().replace(":", "").lowercase(),
+            upMbps = upMbps.trim().toIntOrNull() ?: 0,
+            downMbps = downMbps.trim().toIntOrNull() ?: 0,
+        )
+        else -> NodeSettings()
+    }
+    /** 把解析出的节点填进表单；用户已经填了名称就不改名称。 */
+    fun applyParsed(p: NetworkEntry) {
+        if (name.isBlank()) {
+            val taken = entries.filter { it.kind == NetworkKind.PROXY && it.id != id }.map { it.name.trim().lowercase() }.toMutableSet()
+            name = uniqueNetworkName(p.name.ifBlank { proxyAddressLabel(p.proxyHost, p.proxyPort) }, taken)
+        }
+        proxyType = p.proxyType
+        proxyHost = p.proxyHost
+        proxyPort = p.proxyPort.toString()
+        username = ""
+        password = p.password
+        val n = p.node
+        uuid = n.uuid
+        security = when { n.reality -> NodeSecurity.REALITY; n.tls -> NodeSecurity.TLS; else -> NodeSecurity.NONE }
+        vision = n.flow.isNotEmpty()
+        sni = n.sni
+        insecure = n.insecure
+        alpn = n.alpn.joinToString(",")
+        fingerprint = n.fingerprint
+        realityKey = n.realityPublicKey
+        shortId = n.realityShortId
+        transport = n.transport.ifEmpty { NodeTransport.TCP }
+        path = n.path
+        transportHost = n.transportHost
+        serviceName = n.serviceName
+        obfs = n.obfs.isNotEmpty()
+        obfsPassword = n.obfsPassword
+        hopPorts = n.ports
+        hopInterval = n.hopInterval.takeIf { it > 0 }?.toString().orEmpty()
+        pin = n.pinSha256
+        upMbps = n.upMbps.takeIf { it > 0 }?.toString().orEmpty()
+        downMbps = n.downMbps.takeIf { it > 0 }?.toString().orEmpty()
+    }
     var baseline by remember(id) { mutableStateOf(rawDraft()) }
     fun current(): NetworkEntry = when (kind) {
         NetworkKind.TAILSCALE -> (savedEntry ?: base).copy(name = name.trim(), kind = kind,
             controlUrl = if (official) NetworkEntry.OFFICIAL_CONTROL_URL else controlUrl.trim(), deviceName = deviceName.trim())
         NetworkKind.PROXY -> (savedEntry ?: base).copy(name = name.trim(), kind = kind, proxyType = proxyType,
-            proxyHost = proxyHost.trim(), proxyPort = requireNotNull(portValue), username = username,
-            password = if (proxyType == ProxyType.SOCKS4) "" else password,
-            extraCaPem = if (proxyType == ProxyType.HTTPS) extraCa.trim() else "")
+            proxyHost = proxyHost.trim(), proxyPort = requireNotNull(portValue), username = if (proxyType.isNode) "" else username,
+            password = if (proxyType == ProxyType.SOCKS4 || proxyType == ProxyType.VLESS) "" else password,
+            extraCaPem = if (proxyType == ProxyType.HTTPS) extraCa.trim() else "",
+            node = nodeDraft(), group = group.trim())
+    }
+    fun parseLink() {
+        val text = link.trim()
+        if (parsing || submitting || text.isEmpty()) return
+        parsing = true
+        linkOutcome = null
+        scope.launch {
+            try {
+                linkOutcome = when (val result = onParseLink(text)) {
+                    is MokeViewModel.NodeParse.Ok -> {
+                        val first = result.nodes.first().entry
+                        applyParsed(first)
+                        link = ""
+                        LinkOutcome.Filled(first.name.ifBlank { proxyAddressLabel(first.proxyHost, first.proxyPort) }, result.nodes.size, result.skipped)
+                    }
+                    is MokeViewModel.NodeParse.Failed -> LinkOutcome.Error(result.message)
+                }
+            } finally { parsing = false }
+        }
+    }
+    fun testDraft() {
+        submitted = true
+        val first = errors.indexOfFirst { it != null }
+        if (first >= 0) { scope.launch { targets[first].reveal() }; return }
+        onTestLatency(draftLatencyKey, current())
     }
     fun submit(login: Boolean = false, useKey: Boolean = false) {
         if (submitting) return
@@ -422,31 +662,151 @@ fun NetworkEditScreen(
                         onCancel = { onCancelLogin(savedEntry ?: base) }, onLogout = { confirmLogout = true })
                 }
                 NetworkKind.PROXY -> {
+                    val revealToggle: @Composable () -> Unit = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, contentDescription = stringResource(if (showPassword) R.string.action_hide else R.string.action_reveal))
+                        }
+                    }
+                    val secretTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation()
                     LabeledChoices(stringResource(R.string.field_proxy_type), ProxyType.entries.map(::proxyTypeLabel), proxyType.ordinal, {
                         val next = ProxyType.entries[it]
                         proxyPort = changedProxyPort(proxyPort, proxyType, next)
+                        if (next.isNode && !proxyType.isNode && security == NodeSecurity.NONE) security = NodeSecurity.TLS
                         proxyType = next
                     }, enabled = !submitting)
-                    FormTextField(proxyHost, { proxyHost = it }, stringResource(R.string.field_proxy_host), error = hostError, submitted = submitted,
+                    if (proxyType.isNode || savedEntry == null) {
+                        FormTextField(link, { link = it; linkOutcome = null }, stringResource(R.string.node_link_field), hint = stringResource(R.string.node_link_hint),
+                            enabled = !submitting && !parsing, singleLine = false, maxLines = 4,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.editorTarget(targets[22]))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { parseLink() }, enabled = link.isNotBlank() && !submitting && !parsing) {
+                                Text(stringResource(R.string.action_parse))
+                            }
+                            if (parsing) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        }
+                        when (val outcome = linkOutcome) {
+                            null -> Unit
+                            is LinkOutcome.Error -> InfoNote(outcome.message, error = true)
+                            is LinkOutcome.Filled -> InfoNote(listOfNotNull(
+                                stringResource(R.string.node_link_filled, outcome.name),
+                                if (outcome.total > 1) stringResource(R.string.node_link_multiple, outcome.total) else null,
+                                if (outcome.skipped > 0) stringResource(R.string.node_parse_skipped, outcome.skipped) else null,
+                            ).joinToString("\n"))
+                        }
+                    }
+                    FormTextField(proxyHost, { proxyHost = it }, stringResource(if (isNode) R.string.field_node_host else R.string.field_proxy_host), error = hostError, submitted = submitted,
                         enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next), modifier = Modifier.editorTarget(targets[3]))
                     FormTextField(proxyPort, { proxyPort = it }, stringResource(R.string.field_port), error = portError, submitted = submitted,
                         enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next), modifier = Modifier.editorTarget(targets[4]))
-                    FormTextField(username, { username = it }, stringResource(if (proxyType == ProxyType.SOCKS4) R.string.field_user_id_optional else R.string.field_proxy_username),
-                        error = userError, submitted = submitted, enabled = !submitting, modifier = Modifier.editorTarget(targets[5]))
-                    if (proxyType != ProxyType.SOCKS4) FormTextField(password, { password = it }, stringResource(R.string.field_proxy_password),
-                        error = passwordError, submitted = submitted, enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.editorTarget(targets[6]),
-                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = { IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, contentDescription = stringResource(if (showPassword) R.string.action_hide else R.string.action_reveal))
-                        } })
-                    if (proxyType == ProxyType.HTTP && (username.isNotEmpty() || password.isNotEmpty())) InfoNote(stringResource(R.string.proxy_http_plaintext_note))
-                    if (proxyType == ProxyType.HTTPS) FormTextField(extraCa, { extraCa = it }, stringResource(R.string.field_extra_ca),
-                        error = caError, submitted = submitted, hint = stringResource(R.string.extra_ca_hint), singleLine = false, minLines = 2, maxLines = 6,
-                        enabled = !submitting, modifier = Modifier.editorTarget(targets[7]))
+                    if (!isNode) {
+                        FormTextField(username, { username = it }, stringResource(if (proxyType == ProxyType.SOCKS4) R.string.field_user_id_optional else R.string.field_proxy_username),
+                            error = userError, submitted = submitted, enabled = !submitting, modifier = Modifier.editorTarget(targets[5]))
+                        if (proxyType != ProxyType.SOCKS4) FormTextField(password, { password = it }, stringResource(R.string.field_proxy_password),
+                            error = passwordError, submitted = submitted, enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.editorTarget(targets[6]),
+                            visualTransformation = secretTransformation, trailingIcon = revealToggle)
+                        if (proxyType == ProxyType.HTTP && (username.isNotEmpty() || password.isNotEmpty())) InfoNote(stringResource(R.string.proxy_http_plaintext_note))
+                        if (proxyType == ProxyType.HTTPS) FormTextField(extraCa, { extraCa = it }, stringResource(R.string.field_extra_ca),
+                            error = caError, submitted = submitted, hint = stringResource(R.string.extra_ca_hint), singleLine = false, minLines = 2, maxLines = 6,
+                            enabled = !submitting, modifier = Modifier.editorTarget(targets[7]))
+                    } else if (vless) {
+                        FormTextField(uuid, { uuid = it }, stringResource(R.string.field_node_uuid), error = uuidError, submitted = submitted, enabled = !submitting,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.editorTarget(targets[10]),
+                            visualTransformation = secretTransformation, trailingIcon = revealToggle)
+                    } else {
+                        FormTextField(password, { password = it }, stringResource(R.string.field_node_password), error = passwordError, submitted = submitted, enabled = !submitting,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.editorTarget(targets[6]),
+                            visualTransformation = secretTransformation, trailingIcon = revealToggle)
+                    }
+                    if (isNode && !hy2) {
+                        val options = if (vless) listOf(NodeSecurity.NONE, NodeSecurity.TLS, NodeSecurity.REALITY) else listOf(NodeSecurity.TLS, NodeSecurity.NONE)
+                        val labels = options.map { when (it) {
+                            NodeSecurity.NONE -> stringResource(R.string.node_security_none)
+                            NodeSecurity.TLS -> "TLS"
+                            NodeSecurity.REALITY -> "Reality"
+                        } }
+                        val shown = options.indexOf(security).takeIf { it >= 0 } ?: options.indexOf(NodeSecurity.TLS)
+                        LabeledChoices(stringResource(R.string.field_node_security), labels, shown, { security = options[it] }, enabled = !submitting)
+                        if (!streamTls) InfoNote(stringResource(R.string.node_plaintext_note))
+                    }
+                    if (streamTls || hy2) {
+                        FormTextField(sni, { sni = it }, stringResource(R.string.field_node_sni), error = sniError, submitted = submitted,
+                            hint = stringResource(if (reality) R.string.node_reality_sni_hint else R.string.node_sni_hint), enabled = !submitting,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next), modifier = Modifier.editorTarget(targets[13]))
+                    }
+                    if (reality) {
+                        FormTextField(realityKey, { realityKey = it }, stringResource(R.string.field_reality_public_key), error = realityKeyError, submitted = submitted,
+                            enabled = !submitting, modifier = Modifier.editorTarget(targets[11]))
+                        FormTextField(shortId, { shortId = it }, stringResource(R.string.field_reality_short_id), error = shortIdError, submitted = submitted,
+                            hint = stringResource(R.string.node_short_id_hint), enabled = !submitting, modifier = Modifier.editorTarget(targets[12]))
+                    }
+                    if (streamTls) {
+                        val values = listOf("") + NODE_FINGERPRINTS + listOfNotNull(fingerprint.takeIf { it.isNotEmpty() && it !in NODE_FINGERPRINTS })
+                        val labels = values.map { if (it.isEmpty()) stringResource(if (reality) R.string.node_fingerprint_default_chrome else R.string.node_fingerprint_default) else it }
+                        LabeledChoices(stringResource(R.string.field_node_fingerprint), labels, values.indexOf(fingerprint).coerceAtLeast(0),
+                            { fingerprint = values[it] }, enabled = !submitting)
+                    }
+                    if (streamTls || hy2) {
+                        FormTextField(alpn, { alpn = it }, stringResource(R.string.field_node_alpn), error = alpnError, submitted = submitted,
+                            hint = stringResource(if (hy2) R.string.node_alpn_hint_hy2 else R.string.node_alpn_hint), enabled = !submitting, modifier = Modifier.editorTarget(targets[20]))
+                        if (!reality) FormSwitch(stringResource(R.string.field_node_insecure), insecure, { insecure = it }, enabled = !submitting,
+                            hint = stringResource(R.string.node_insecure_hint))
+                        if (insecure && !reality && !(hy2 && pin.isNotBlank())) InfoNote(stringResource(R.string.node_insecure_warning), error = true)
+                    }
+                    if (isNode && !hy2) {
+                        LabeledChoices(stringResource(R.string.field_node_transport), NodeTransport.all.map(::transportLabel),
+                            NodeTransport.all.indexOf(transport).coerceAtLeast(0), { transport = NodeTransport.all[it] }, enabled = !submitting)
+                        if (pathTransport) {
+                            FormTextField(path, { path = it }, stringResource(R.string.field_node_path), submitted = submitted,
+                                hint = stringResource(if (transport == NodeTransport.WS) R.string.node_ws_path_hint else R.string.node_path_hint), enabled = !submitting)
+                            FormTextField(transportHost, { transportHost = it }, stringResource(R.string.field_node_transport_host), error = transportHostError, submitted = submitted,
+                                hint = stringResource(if (transport == NodeTransport.HTTP2) R.string.node_h2_host_hint else R.string.node_transport_host_hint),
+                                enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.editorTarget(targets[21]))
+                        }
+                        if (transport == NodeTransport.GRPC) FormTextField(serviceName, { serviceName = it }, stringResource(R.string.field_node_service_name),
+                            submitted = submitted, enabled = !submitting)
+                        if (vless && streamTls && transport == NodeTransport.TCP) {
+                            LabeledChoices(stringResource(R.string.field_node_flow), listOf(stringResource(R.string.node_flow_none), FLOW_VISION),
+                                if (vision) 1 else 0, { vision = it == 1 }, enabled = !submitting)
+                        }
+                    }
+                    if (hy2) {
+                        FormTextField(pin, { pin = it }, stringResource(R.string.field_node_pin), error = pinError, submitted = submitted,
+                            hint = stringResource(R.string.node_pin_hint), enabled = !submitting, modifier = Modifier.editorTarget(targets[17]))
+                        FormSwitch(stringResource(R.string.field_node_obfs), obfs, { obfs = it }, enabled = !submitting, hint = stringResource(R.string.node_obfs_hint))
+                        if (obfs) FormTextField(obfsPassword, { obfsPassword = it }, stringResource(R.string.field_node_obfs_password), error = obfsError, submitted = submitted,
+                            enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.editorTarget(targets[14]),
+                            visualTransformation = secretTransformation, trailingIcon = revealToggle)
+                        FormTextField(hopPorts, { hopPorts = it }, stringResource(R.string.field_node_ports), error = hopPortsError, submitted = submitted,
+                            hint = stringResource(R.string.node_ports_hint), enabled = !submitting, modifier = Modifier.editorTarget(targets[15]))
+                        if (hopPorts.isNotBlank()) FormTextField(hopInterval, { hopInterval = it }, stringResource(R.string.field_node_hop_interval), error = hopIntervalError,
+                            submitted = submitted, hint = stringResource(R.string.node_hop_interval_hint), enabled = !submitting,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.editorTarget(targets[16]))
+                        FormTextField(upMbps, { upMbps = it }, stringResource(R.string.field_node_up), error = upError, submitted = submitted,
+                            hint = stringResource(R.string.node_bandwidth_hint), enabled = !submitting,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.editorTarget(targets[18]))
+                        FormTextField(downMbps, { downMbps = it }, stringResource(R.string.field_node_down), error = downError, submitted = submitted,
+                            enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.editorTarget(targets[19]))
+                    }
+                    FormTextField(group, { group = it }, stringResource(R.string.field_proxy_group), hint = stringResource(R.string.proxy_group_hint), enabled = !submitting)
+                    val groupNames = proxyGroupNames(entries).filter { !it.equals(group.trim(), ignoreCase = true) }.take(8)
+                    if (groupNames.isNotEmpty()) {
+                        LabeledChoices(stringResource(R.string.proxy_group_existing), groupNames, -1, { group = groupNames[it] }, enabled = !submitting)
+                    }
+                    if (isNode) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(stringResource(R.string.node_latency_label), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            LatencyButton(latency[draftLatencyKey], onTest = { testDraft() }, enabled = !submitting)
+                        }
+                        InfoNote(stringResource(R.string.node_latency_hint))
+                    }
+                    savedEntry?.takeIf { it.subscriptionId.isNotEmpty() }?.let { stored ->
+                        subscriptions.firstOrNull { it.id == stored.subscriptionId }?.let { InfoNote(stringResource(R.string.node_from_subscription_note, it.name)) }
+                        if (stored.stale) InfoNote(stringResource(R.string.node_stale_note), error = true)
+                    }
                     if (!proxyType.carriesUdp) {
                         val mosh = moshHostsUsing(id)
                         InfoNote(if (mosh > 0) pluralStringResource(R.plurals.proxy_no_udp_mosh_hosts, mosh, mosh) else stringResource(R.string.proxy_no_udp_note), error = mosh > 0)
-                    } else InfoNote(stringResource(R.string.proxy_socks5_udp_note))
+                    } else InfoNote(stringResource(if (isNode) R.string.node_udp_note else R.string.proxy_socks5_udp_note))
                 }
             }
             if (savedEntry != null) TextButton(onClick = { confirmDelete = true }, enabled = !submitting, contentPadding = PaddingValues(horizontal = 4.dp)) {
@@ -479,7 +839,7 @@ fun NetworkEditScreen(
 /** Wrapping choices keep long translations and large fonts usable on narrow screens. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun LabeledChoices(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit, enabled: Boolean = true) {
+internal fun LabeledChoices(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit, enabled: Boolean = true) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

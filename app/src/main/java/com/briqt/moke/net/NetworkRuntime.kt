@@ -103,6 +103,9 @@ internal class NetworkRuntime(
     private fun cancelled(): Nothing = throw Failure("CANCELLED", "network operation is no longer current")
     private fun controlChanged(): Nothing = throw Failure("CONTROL_CHANGED", "control server differs from this identity; use a new network or explicitly forget the old identity")
 
+    /** 只做一次性的 netbridge 初始化（信任锚、回环 SOCKS），不启动任何网络。 */
+    fun prepare() = ensureInitialized()
+
     private fun ensureInitialized() {
         if (initialized) return
         synchronized(initialization) {

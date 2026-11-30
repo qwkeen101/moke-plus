@@ -41,6 +41,9 @@ import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.NetworkStore
 import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
+import com.briqt.moke.data.Subscription
+import com.briqt.moke.data.SubscriptionNode
+import com.briqt.moke.data.subscriptionNodes
 import com.briqt.moke.data.Route
 import com.briqt.moke.data.clearDanglingJumps
 import com.briqt.moke.data.SessionPersistence
@@ -55,6 +58,11 @@ import com.briqt.moke.data.migrateInlineKeysLocked
 import com.briqt.moke.net.NetworkException
 import com.briqt.moke.net.NetworkManager
 import com.briqt.moke.net.NetworkRecovery
+import com.briqt.moke.net.NodeLatency
+import com.briqt.moke.net.NodeLatencyTester
+import com.briqt.moke.net.SubscriptionException
+import com.briqt.moke.net.SubscriptionFailure
+import com.briqt.moke.net.SubscriptionFetcher
 import com.briqt.moke.net.RecoveryKind
 import com.briqt.moke.net.recovery
 import com.briqt.moke.net.describe
@@ -518,6 +526,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         val old = networks.value.firstOrNull { it.id == entry.id }
         val result = sessions.tmuxMemoryMutex.withLock { networkStore.commit(entry, editing) }
         if (result is StoreResult.Saved) {
+            if (old != null && result.value.revision != old.revision) _latency.update { it - old.id }
             if (old != null && result.value.revision != old.revision && networkManager.leases(old) > 0) {
                 _networkNotice.value = str(R.string.network_saved_sessions_unaffected)
             }
@@ -581,6 +590,129 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }.await()
+
+    // ---------- 节点（VLESS / Hysteria2 / Trojan）：链接解析、订阅、测速 ----------
+
+    val subscriptionsState: StateFlow<ListState<Subscription>> = networkStore.subscriptions
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ListState.Loading)
+
+    /** 解析结果：节点（带订阅里的身份）与跳过的数量，或一句给人看的失败原因。 */
+    sealed interface NodeParse {
+        data class Ok(val nodes: List<SubscriptionNode>, val skipped: Int) : NodeParse
+        data class Failed(val message: String) : NodeParse
+    }
+
+    /** 粘贴的分享链接（几条链接、整段订阅内容也行）→ 节点。纯本地，不联网。 */
+    suspend fun parseNodes(text: String): NodeParse = withContext(Dispatchers.Default) {
+        if (text.isBlank()) return@withContext NodeParse.Failed(str(R.string.node_parse_empty))
+        try {
+            val (nodes, skipped) = subscriptionNodes(NetworkManager.parseNodes(text))
+            when {
+                nodes.isNotEmpty() -> NodeParse.Ok(nodes, skipped)
+                skipped > 0 -> NodeParse.Failed(str(R.string.node_parse_only_unsupported, skipped))
+                else -> NodeParse.Failed(str(R.string.node_parse_failed))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            NodeParse.Failed(str(R.string.node_parse_failed))
+        }
+    }
+
+    /** 获取并解析订阅。订阅地址走手机自己的网络；失败原因里不带地址。 */
+    suspend fun fetchSubscription(url: String): NodeParse = withContext(Dispatchers.IO) {
+        val text = try {
+            SubscriptionFetcher.fetch(url)
+        } catch (e: SubscriptionException) {
+            return@withContext NodeParse.Failed(subscriptionFailureText(e))
+        }
+        parseNodes(text)
+    }
+
+    private fun subscriptionFailureText(e: SubscriptionException): String = when (e.reason) {
+        SubscriptionFailure.INVALID_URL -> str(R.string.subscription_url_invalid)
+        SubscriptionFailure.HTTP -> str(R.string.subscription_err_http, e.httpCode)
+        SubscriptionFailure.NETWORK -> str(R.string.subscription_err_network)
+        SubscriptionFailure.TOO_LARGE -> str(R.string.subscription_err_too_large)
+        SubscriptionFailure.EMPTY -> str(R.string.subscription_err_empty)
+        SubscriptionFailure.UNREADABLE -> str(R.string.node_parse_failed)
+    }
+
+    /**
+     * 保存订阅；[nodes] 非空时把 [addKeys] 里勾选的节点存成代理（已保存的同时刷新参数）。
+     * 没勾选的节点不会被存下来。
+     */
+    suspend fun saveSubscription(
+        subscription: Subscription,
+        editing: Boolean,
+        nodes: List<SubscriptionNode>?,
+        addKeys: Set<String>,
+    ): StoreResult<Subscription> {
+        val result = sessions.tmuxMemoryMutex.withLock {
+            networkStore.commitSubscription(subscription, editing, nodes, addKeys, System.currentTimeMillis())
+        }
+        return when (result) {
+            is StoreResult.Failed -> result
+            is StoreResult.Saved -> {
+                refreshNetworksOnce()
+                StoreResult.Saved(result.value.first)
+            }
+        }
+    }
+
+    data class SubscriptionUpdate(val ok: Boolean, val message: String)
+
+    /** 更新订阅：只刷新已保存的节点，订阅里消失的只做标记；获取失败时什么都不改。 */
+    suspend fun updateSubscription(subscription: Subscription): SubscriptionUpdate {
+        val parsed = fetchSubscription(subscription.url)
+        if (parsed is NodeParse.Failed) return SubscriptionUpdate(false, parsed.message)
+        parsed as NodeParse.Ok
+        val result = sessions.tmuxMemoryMutex.withLock {
+            networkStore.refreshSubscription(subscription.id, parsed.nodes, System.currentTimeMillis())
+        }
+        return when (result) {
+            is StoreResult.Failed -> SubscriptionUpdate(false, str(R.string.store_save_failed) + "\n" + str(storeFailureMessage(result.reason)))
+            is StoreResult.Saved -> {
+                val ids = result.value.items.filter { it.subscriptionId == subscription.id }.map { it.id }.toSet()
+                _latency.update { it.filterKeys { key -> key !in ids } }
+                refreshNetworksOnce()
+                SubscriptionUpdate(true, str(R.string.subscription_updated, result.value.updated, result.value.stale))
+            }
+        }
+    }
+
+    /** 删除订阅；它的节点保留为独立代理。 */
+    suspend fun deleteSubscription(subscription: Subscription): StoreResult<Unit> =
+        sessions.tmuxMemoryMutex.withLock { networkStore.removeSubscription(subscription.id) }
+
+    private val latencyTester by lazy { NodeLatencyTester { networkManager.measureLatency(it) } }
+    private val _latency = MutableStateFlow<Map<String, NodeLatency>>(emptyMap())
+
+    /** 测速结果，按调用方给的键（已保存的代理用其 id；订阅选择页、编辑页用各自的前缀）。 */
+    val latency: StateFlow<Map<String, NodeLatency>> = _latency.asStateFlow()
+
+    /** 端到端测速（经节点取 generate_204），最多同时 10 个；正在测的不重复发起。 */
+    fun testLatency(targets: List<Pair<String, NetworkEntry>>) {
+        val fresh = targets.filter { (key, e) -> e.isNode && _latency.value[key] != NodeLatency.Testing }.distinctBy { it.first }
+        if (fresh.isEmpty()) return
+        _latency.update { m -> m + fresh.associate { it.first to NodeLatency.Testing } }
+        for ((key, entry) in fresh) viewModelScope.launch {
+            val result = try {
+                latencyTester.test(entry)
+            } catch (e: CancellationException) {
+                _latency.update { it - key }
+                throw e
+            } catch (_: Throwable) {
+                NodeLatency.Failed("INTERNAL")
+            }
+            _latency.update { it + (key to result) }
+        }
+    }
+
+    /** 丢掉某个前缀下的结果（离开订阅选择页、编辑页时）。 */
+    fun clearLatency(prefix: String) {
+        _latency.update { m -> m.filterKeys { !it.startsWith(prefix) } }
+    }
 
     // ---------- 同步（WebDAV 配置网盘） ----------
 

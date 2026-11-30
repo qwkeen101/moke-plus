@@ -27,6 +27,7 @@ fun NetworkException.describe(context: Context): String {
         "PROXY_NO_UDP" -> R.string.net_err_proxy_no_udp
         "BUSY" -> R.string.net_err_busy
         "CONTROL_CHANGED" -> R.string.net_err_control_changed
+        "INVALID_ARGUMENT" -> R.string.net_err_invalid_config
         else -> return context.localized(R.string.net_err_internal, code)
     }
     return context.localized(id, name)

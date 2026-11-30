@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/briqt/moke/netbridge/internal/codes"
 	"github.com/briqt/moke/netbridge/internal/netstate"
+	"github.com/briqt/moke/netbridge/internal/nodenet"
 	"github.com/briqt/moke/netbridge/internal/proxynet"
 	"github.com/briqt/moke/netbridge/internal/relay"
 	"github.com/briqt/moke/netbridge/internal/socks"
@@ -53,11 +55,14 @@ type network struct {
 	id string
 	// op serialises lifecycle calls on this network (start/login/logout/stop);
 	// it is never held while waiting on another network.
-	op      sync.Mutex
-	node    tailnetNode
-	dir     string // Tailnet working directory; unique per live node.
-	proxy   *proxynet.Config
-	secrets []string
+	op    sync.Mutex
+	node  tailnetNode
+	dir   string // Tailnet working directory; unique per live node.
+	proxy *proxynet.Config
+	// outbound is a VLESS, Hysteria2 or Trojan node (a proxy entry the app stores
+	// like any other); it owns sockets and must be closed on stop.
+	outbound *nodenet.Client
+	secrets  []string
 	// Guarded by bridge.mu.
 	leases   int
 	stopping bool
@@ -307,6 +312,12 @@ func (b *bridge) startNode(configJSON string) error {
 }
 
 func (b *bridge) startProxy(configJSON string) error {
+	var head struct {
+		Type string `json:"type"`
+	}
+	if len(configJSON) <= 65536 && json.Unmarshal([]byte(configJSON), &head) == nil && nodenet.Supports(head.Type) {
+		return b.startNodeProxy(configJSON)
+	}
 	c, err := proxynet.ParseConfig(configJSON)
 	if err != nil {
 		return codes.Boundary("", err, codes.InvalidArgument)
@@ -319,6 +330,32 @@ func (b *bridge) startProxy(configJSON string) error {
 	b.mu.Unlock()
 	n := &network{id: c.ID, proxy: &c, secrets: proxySecrets(c)}
 	if err := b.reserve(n); err != nil {
+		return err
+	}
+	b.publish(n, true)
+	return nil
+}
+
+// startNodeProxy registers a VLESS, Hysteria2 or Trojan node. Building the
+// client does no network I/O; the node is first contacted by a connection.
+func (b *bridge) startNodeProxy(configJSON string) error {
+	c, err := nodenet.ParseConfig(configJSON)
+	if err != nil {
+		return codes.Boundary("", err, codes.InvalidArgument)
+	}
+	if !validID(c.ID) {
+		return codes.New(codes.InvalidArgument, "invalid proxy ID")
+	}
+	b.mu.Lock()
+	c.Roots = b.roots
+	b.mu.Unlock()
+	client, err := nodenet.New(c)
+	if err != nil {
+		return codes.Boundary("start node", err, codes.InvalidArgument, c.Secrets()...)
+	}
+	n := &network{id: c.ID, outbound: client, secrets: c.Secrets()}
+	if err := b.reserve(n); err != nil {
+		client.Close()
 		return err
 	}
 	b.publish(n, true)
@@ -383,6 +420,9 @@ func (b *bridge) stop(id string) error {
 	n.stopping = true
 	delete(b.networks, id)
 	b.mu.Unlock()
+	if n.outbound != nil {
+		return codes.Boundary("stop node", n.outbound.Close(), codes.Internal, n.secrets...)
+	}
 	if n.node != nil {
 		return codes.Boundary("stop node", n.node.Close(), codes.Internal, n.secrets...)
 	}
@@ -625,6 +665,9 @@ func (s *dialSession) Dial(ctx context.Context, target string) (net.Conn, error)
 	if n.node != nil {
 		return n.node.Dial(ctx, target)
 	}
+	if n.outbound != nil {
+		return n.outbound.DialTCP(ctx, target)
+	}
 	return n.proxy.DialTCP(ctx, target)
 }
 
@@ -696,6 +739,15 @@ func (b *bridge) openUDPRelay(configJSON string) (relay.Info, error) {
 	}
 	var network relay.Network
 	switch {
+	case n.outbound != nil:
+		// Hysteria2 datagrams, VLESS XUDP or Trojan UDP: every datagram names its
+		// destination, so one session serves the relay; a lost session reopens.
+		client := n.outbound
+		network = relay.Network{ID: n.id, AnySource: true, Reopen: true, ListenPacket: func(string, string) (net.PacketConn, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+			defer cancel()
+			return client.ListenPacket(ctx)
+		}}
 	case n.proxy != nil:
 		if !n.proxy.SupportsUDP() {
 			b.release(n)

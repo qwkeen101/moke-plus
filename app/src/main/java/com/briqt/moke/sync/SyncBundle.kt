@@ -108,7 +108,13 @@ data class SyncBundle(
                 put("kind", e.kind.name)
                 put("controlUrl", e.controlUrl)
             }
-            NetworkKind.PROXY -> e.toJson().apply { remove("revision") }
+            // Subscriptions are not part of a backup, so their links stay on this device.
+            NetworkKind.PROXY -> e.toJson().apply {
+                remove("revision")
+                remove("subscriptionId")
+                remove("subscriptionKey")
+                remove("stale")
+            }
         }
 
         /** 只比较会同步的部分：用于判断「有没有变」（Android 自带的 org.json 没有 similar）。 */
@@ -120,7 +126,7 @@ data class SyncBundle(
         private fun syncedKey(e: KeyEntry) = e.copy(privateKeyPem = normalizeKeyPem(e.privateKeyPem), createdAt = 0L)
         private fun syncedNetwork(e: NetworkEntry) =
             if (e.kind == NetworkKind.TAILSCALE) NetworkEntry(id = e.id, name = e.name, kind = e.kind, controlUrl = e.controlUrl)
-            else e.copy(revision = 1)
+            else e.copy(revision = 1, subscriptionId = "", subscriptionKey = "", stale = false)
 
         /** @throws NewerFormatException 文件来自更新的版本、本版本读不懂。 */
         fun decode(bytes: ByteArray): SyncBundle {

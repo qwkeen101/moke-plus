@@ -89,6 +89,48 @@ class FormValidationTest {
         assertTrue(FormValidation.proxyCredential("pass:word", ProxyType.HTTP, false))
     }
 
+    @Test fun `node protocols default to port 443`() {
+        for (type in listOf(ProxyType.VLESS, ProxyType.HYSTERIA2, ProxyType.TROJAN)) assertEquals(443, defaultPort(type))
+        assertEquals("443", changedProxyPort("1080", ProxyType.SOCKS5, ProxyType.VLESS))
+    }
+
+    @Test fun `node fields follow the bridge rules`() {
+        assertTrue(FormValidation.nodeUuid("b831381d-6324-4d53-ad4f-8cda48b30811"))
+        assertTrue(FormValidation.nodeUuid("b831381d63244d53ad4f8cda48b30811"))
+        assertTrue(FormValidation.nodeUuid("my-short-id"))
+        assertFalse(FormValidation.nodeUuid(""))
+        assertFalse(FormValidation.nodeUuid("has space"))
+        assertFalse(FormValidation.nodeUuid("x".repeat(31)))
+        assertTrue(FormValidation.realityPublicKey("jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"))
+        assertFalse(FormValidation.realityPublicKey("jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI+T4E7RoLJS0"))
+        assertFalse(FormValidation.realityPublicKey("short"))
+        for (id in listOf("", "ab", "6ba85179e30d4fc2")) assertTrue(id, FormValidation.realityShortId(id))
+        for (id in listOf("abc", "zz", "6ba85179e30d4fc2aa")) assertFalse(id, FormValidation.realityShortId(id))
+        assertTrue(FormValidation.serverName(""))
+        assertTrue(FormValidation.serverName("www.microsoft.com"))
+        assertTrue(FormValidation.serverName("2001:db8::1"))
+        assertFalse(FormValidation.serverName("example.com:443"))
+        assertFalse(FormValidation.serverName("a b"))
+        for (ports in listOf("", "20000-30000", "443,8443", "443, 20000-30000", "20000:30000")) assertTrue(ports, FormValidation.hopPorts(ports))
+        for (ports in listOf("0", "30000-20000", "a-b", "443,", "70000")) assertFalse(ports, FormValidation.hopPorts(ports))
+        assertTrue(FormValidation.hopInterval(""))
+        assertTrue(FormValidation.hopInterval("30"))
+        assertFalse(FormValidation.hopInterval("4"))
+        assertFalse(FormValidation.hopInterval("3601"))
+        assertTrue(FormValidation.certificatePin(""))
+        assertTrue(FormValidation.certificatePin("AB:".repeat(31) + "AB"))
+        assertFalse(FormValidation.certificatePin("ab".repeat(31)))
+        assertTrue(FormValidation.mbps("100000"))
+        assertFalse(FormValidation.mbps("100001"))
+        assertFalse(FormValidation.mbps("1.5"))
+        assertTrue(FormValidation.alpn("h2,http/1.1"))
+        assertFalse(FormValidation.alpn("h2,http 1.1"))
+        assertFalse(FormValidation.alpn((1..9).joinToString(",") { "p$it" }))
+        assertTrue(FormValidation.nodePassword("p@ss:word"))
+        assertFalse(FormValidation.nodePassword(""))
+        assertFalse(FormValidation.nodePassword("a\nb"))
+    }
+
     @Test fun `auth keys only permit trimming outside pasted whitespace`() {
         assertTrue(FormValidation.authKey(" \n\tkey-value\r\n"))
         assertTrue(FormValidation.authKey("a".repeat(4096)))

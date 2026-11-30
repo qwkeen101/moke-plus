@@ -55,6 +55,7 @@ echo "==> gomobile bind（$want，NDK $NDK_VERSION，arm64，API 30）"
 candidate="$STAGE/netbridge.aar"
 (cd "$MODULE" && PATH="$WORK/bin:$PATH" gomobile bind \
   -target=android/arm64 -androidapi=30 -javapkg=com.briqt.moke.go \
+  -tags=with_utls \
   -ldflags="-s -w -buildid=" -o "$candidate" .)
 rm -f "${candidate%.aar}-sources.jar"
 bash "$VERIFY" record "$candidate" "$inputs"

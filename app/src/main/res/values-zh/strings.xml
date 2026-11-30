@@ -515,7 +515,7 @@
     <string name="section_tailscale">Tailscale</string>
     <string name="section_proxy">代理</string>
     <string name="tailscale_empty">连接 tailnet 中的主机，不占用系统 VPN。</string>
-    <string name="proxy_empty">经 SOCKS 或 HTTP 代理连接主机。</string>
+    <string name="proxy_empty">经 SOCKS、HTTP、VLESS、Hysteria2 或 Trojan 代理连接主机；只影响选了它的连接。</string>
     <string name="add_tailnet">添加 Tailscale</string>
     <string name="add_proxy">添加代理</string>
     <string name="tailnet_limit">最多添加 %1$d 个 Tailscale 网络。</string>
@@ -557,7 +557,7 @@
     <string name="proxy_http_plaintext_note">用户名和密码将以明文发送给代理。</string>
     <string name="field_extra_ca">额外证书（可选）</string>
     <string name="extra_ca_hint">PEM 格式，仅在系统不信任代理证书时填写。</string>
-    <string name="proxy_no_udp_note">此类型不支持 mosh。请使用支持 UDP 的 SOCKS5 代理，或改用 SSH。</string>
+    <string name="proxy_no_udp_note">此类型不支持 mosh。请使用支持 UDP 的 SOCKS5 代理或 VLESS、Hysteria2、Trojan 节点，或改用 SSH。</string>
     <plurals name="proxy_no_udp_mosh_hosts">
         <item quantity="other">有 %1$d 台 mosh 主机使用这个代理，改成这种类型后将无法连接。</item>
     </plurals>
@@ -582,7 +582,7 @@
     <string name="network_missing_option">已删除的网络</string>
     <string name="network_missing_error">选用的网络已被删除，请另选。</string>
     <string name="network_via_jump">经跳板机「%1$s」连接，使用它的网络（%2$s）。</string>
-    <string name="mosh_needs_udp_network">「%1$s」不支持 mosh。请使用支持 UDP 的 SOCKS5 代理，或改用 SSH。</string>
+    <string name="mosh_needs_udp_network">「%1$s」不支持 mosh。请使用支持 UDP 的 SOCKS5 代理或 VLESS、Hysteria2、Trojan 节点，或改用 SSH。</string>
     <string name="badge_network_deleted">网络已删除</string>
     <string name="badge_jump_deleted">跳板机已删除</string>
     <string name="preflight_login_title">登录「%1$s」</string>

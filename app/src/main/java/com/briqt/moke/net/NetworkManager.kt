@@ -10,6 +10,7 @@ import com.briqt.moke.BuildConfig
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.ProxyType
+import com.briqt.moke.data.nodeConfig
 import com.briqt.moke.go.netbridge.Netbridge
 import com.briqt.moke.go.netbridge.StateStore
 import java.io.File
@@ -249,14 +250,25 @@ class NetworkManager(context: Context) {
         .put("hostname", e.deviceName.ifBlank { defaultDeviceName() })
         .toString()
 
-    private fun proxyConfig(e: NetworkEntry, id: String): String = JSONObject()
+    /**
+     * 经节点真实访问一次 http://cp.cloudflare.com/generate_204，直到收到 HTTP 204（不是 ping 服务器）。
+     * 不启动、也不占用这个代理的运行实例；Go 侧最多同时测 10 个，调用方也应限流（见 NodeLatencyTester）。
+     * 阻塞调用，别在主线程上跑。
+     */
+    fun measureLatency(e: NetworkEntry, timeoutMs: Int = LATENCY_TIMEOUT_MS): NodeLatency {
+        if (!e.isNode) return NodeLatency.Failed("INVALID_ARGUMENT")
+        runCatching { runtime.prepare() } // Trust anchors; the test itself needs no running network.
+        return try {
+            NodeLatency.Ok(Netbridge.measureLatency(e.nodeConfig("latency").toString(), timeoutMs.toLong()).toInt())
+        } catch (t: Throwable) {
+            val code = runCatching { JSONObject(t.message.orEmpty()).optString("code") }.getOrNull().orEmpty()
+            if (code == "TIMEOUT") NodeLatency.Timeout else NodeLatency.Failed(code.ifBlank { "INTERNAL" })
+        }
+    }
+
+    private fun proxyConfig(e: NetworkEntry, id: String): String = if (e.proxyType.isNode) e.nodeConfig(id).toString() else JSONObject()
         .put("id", id)
-        .put("type", when (e.proxyType) {
-            ProxyType.SOCKS5 -> "socks5"
-            ProxyType.SOCKS4 -> "socks4a"
-            ProxyType.HTTP -> "http"
-            ProxyType.HTTPS -> "https"
-        })
+        .put("type", e.proxyType.wireName)
         .put("host", e.proxyHost)
         .put("port", e.proxyPort)
         .put("username", e.username)
@@ -266,6 +278,16 @@ class NetworkManager(context: Context) {
 
     companion object {
         private const val IDLE_CHECK_S = 15L
+        const val LATENCY_TIMEOUT_MS = 6_000
+
+        /**
+         * 解析分享链接或订阅内容（Base64、链接列表、Clash YAML、sing-box JSON），纯本地、不联网。
+         * @return netbridge 的 {"nodes":[…],"skipped":n}；读不懂时抛出 [NetworkRuntime.Failure]，消息不含原文。
+         */
+        fun parseNodes(text: String): String = try { Netbridge.parseNodes(text) } catch (t: Throwable) {
+            val o = runCatching { JSONObject(t.message.orEmpty()) }.getOrNull()
+            throw NetworkRuntime.Failure(o?.optString("code")?.ifBlank { null } ?: "INTERNAL", o?.optString("detail").orEmpty())
+        }
 
         /** 默认本设备名：`moke-<机型>`，只留控制面接受的字符。 */
         fun defaultDeviceName(): String = defaultDeviceNameForModel(android.os.Build.MODEL)
