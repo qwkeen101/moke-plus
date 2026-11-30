@@ -3,7 +3,6 @@ package com.briqt.moke.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -532,17 +531,21 @@ private fun InfoLabel(text: String) {
     )
 }
 
-/** 应用图标落款：宣纸方块里是启动图标的笔形与印（与桌面图标同一份矢量）。 */
+/** 应用图标落款：复用启动图标的黛蓝背景与口袋终端前景（与桌面图标完全一致）。 */
 @Composable
 private fun AppMark(size: androidx.compose.ui.unit.Dp) {
     Box(
         modifier = Modifier
             .size(size)
-            .clip(MokeShapes.card)
-            .background(androidx.compose.ui.graphics.Color(0xFFEEECE6)),
+            .clip(MokeShapes.card),
         contentAlignment = Alignment.Center,
     ) {
-        // 前景层 108 单位里可见区是中心 72：放大 1.5 倍，让笔形填满方块的安全区。
+        // 108 单位里可见区是中心 72：放大 1.5 倍，与桌面自适应图标构图完全一致。
+        Image(
+            painterResource(R.drawable.ic_launcher_background),
+            contentDescription = null,
+            modifier = Modifier.requiredSize(size * 1.5f),
+        )
         Image(
             painterResource(R.drawable.ic_launcher_foreground),
             contentDescription = null,
