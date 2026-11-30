@@ -11,7 +11,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.briqt.moke"
+        applicationId = "com.briqt.moke.plus"
         minSdk = 30
         targetSdk = 35
         versionCode = 76

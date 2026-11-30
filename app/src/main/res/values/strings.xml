@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 默认语言 = English（兜底）；中文见 values-zh/strings.xml。 -->
 <resources>
-    <string name="app_name">Moke</string>
-    <string name="app_title">Moke · 墨客</string>
+    <string name="app_name">moke plus</string>
+    <string name="app_title">moke plus</string>
 
     <!-- 通用动作 -->
     <string name="action_back">Back</string>
