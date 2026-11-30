@@ -2,90 +2,134 @@ package com.briqt.moke.update
 
 import android.content.Context
 import com.briqt.moke.R
+import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.localized
+import com.briqt.moke.net.NetworkManager
+import java.math.BigInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
-import java.math.BigInteger
-import java.net.HttpURLConnection
-import java.net.URL
 
 /** 检查更新的结果状态。 */
 sealed interface UpdateStatus {
     data object Idle : UpdateStatus
     data object Checking : UpdateStatus
     data class UpToDate(val current: String) : UpdateStatus
-    data class Available(val latest: String, val url: String) : UpdateStatus
+    data class Available(
+        val latest: String,
+        val url: String,
+        val apkUrl: String = "",
+        val apkSize: Long = 0L,
+    ) : UpdateStatus
     data class Failed(val message: String) : UpdateStatus
 }
 
-/** GitHub Releases 里的一条发布（只取判定所需字段）。 */
+/** GitHub Releases 里的一条发布（只取判定与下载所需字段）。 */
 data class ReleaseEntry(
     val tag: String,
     val url: String,
     val prerelease: Boolean,
     val draft: Boolean,
+    val apkUrl: String = "",
+    val apkName: String = "",
+    val apkSize: Long = 0L,
 )
 
-/** 静默检查发现的新版：tag + 该发布自己的页面地址（rc 与正式版各不相同，须一起记住）。 */
-data class UpdateInfo(val tag: String, val url: String)
+/** 静默检查发现的新版：tag、发布页地址与 APK 直链。 */
+data class UpdateInfo(
+    val tag: String,
+    val url: String,
+    val apkUrl: String = "",
+    val apkSize: Long = 0L,
+)
 
-/** 从 GitHub Releases 查最新版并与当前版本比对。 */
+/** 从 GitHub Releases 查最新版并与当前版本比对，可选经已保存的代理网络拉取。 */
 object UpdateChecker {
-    const val REPO_URL = "https://github.com/briqt/moke"
-    private const val LATEST_API = "https://api.github.com/repos/briqt/moke/releases/latest"
+    const val REPO_URL = "https://github.com/qwkeen101/moke-plus"
+    private const val LATEST_API = "https://api.github.com/repos/qwkeen101/moke-plus/releases/latest"
     // 含预发布时必须用列表接口：/releases/latest 按 GitHub 定义只返回正式版。
-    private const val LIST_API = "https://api.github.com/repos/briqt/moke/releases?per_page=20"
+    private const val LIST_API = "https://api.github.com/repos/qwkeen101/moke-plus/releases?per_page=20"
 
     suspend fun check(
         current: String,
         context: Context,
         includePrerelease: Boolean = false,
+        networks: NetworkManager? = null,
+        proxy: NetworkEntry? = null,
     ): UpdateStatus = withContext(Dispatchers.IO) {
-        // 硬超时兜底：任何慢网络/卡住都在 12s 内收敛，spinner 不会永转。
-        withTimeoutOrNull(12_000) {
-            var conn: HttpURLConnection? = null
+        // 硬超时兜底：经代理建连可能略慢，给 20 秒总预算确保不会永转。
+        val timeoutMs = if (proxy != null) 20_000L else 12_000L
+        withTimeoutOrNull(timeoutMs) {
             try {
-                conn = (URL(if (includePrerelease) LIST_API else LATEST_API).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "moke")
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
-                    instanceFollowRedirects = true
+                val client = AppUpdater.httpClient(networks, proxy, readTimeoutSec = 12L)
+                val request = Request.Builder()
+                    .url(if (includePrerelease) LIST_API else LATEST_API)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "moke-plus")
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val code = response.code
+                    // 404 = 仓库私有或尚无 Release（公开 REST API 不可见）——给出可读提示而非裸 HTTP 码。
+                    if (code == 404) return@withTimeoutOrNull UpdateStatus.Failed(context.localized(R.string.update_none))
+                    if (code !in 200..299) return@withTimeoutOrNull UpdateStatus.Failed("HTTP $code")
+                    val body = response.body.string()
+                    val entries = if (includePrerelease) parseList(body) else listOf(parseOne(JSONObject(body)))
+                    val picked = pickLatest(entries, includePrerelease)
+                        ?: return@withTimeoutOrNull UpdateStatus.Failed(context.localized(R.string.update_parse_failed))
+                    val latest = picked.tag.removePrefix("v").removePrefix("V")
+                    if (isNewer(latest, current)) {
+                        UpdateStatus.Available(picked.tag, picked.url, picked.apkUrl, picked.apkSize)
+                    } else {
+                        UpdateStatus.UpToDate(current)
+                    }
                 }
-                val code = conn.responseCode
-                // 404 = 仓库私有或尚无 Release（公开 REST API 不可见）——给出可读提示而非裸 HTTP 码。
-                if (code == 404) return@withTimeoutOrNull UpdateStatus.Failed(context.localized(R.string.update_none))
-                if (code !in 200..299) return@withTimeoutOrNull UpdateStatus.Failed("HTTP $code")
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val entries = if (includePrerelease) parseList(body) else listOf(parseOne(JSONObject(body)))
-                val picked = pickLatest(entries, includePrerelease)
-                    ?: return@withTimeoutOrNull UpdateStatus.Failed(context.localized(R.string.update_parse_failed))
-                val latest = picked.tag.removePrefix("v").removePrefix("V")
-                if (isNewer(latest, current)) UpdateStatus.Available(picked.tag, picked.url)
-                else UpdateStatus.UpToDate(current)
             } catch (e: Throwable) {
                 // 捕获 Throwable（含 Error），否则未捕获异常会让上层 spinner 永转。
                 UpdateStatus.Failed(e.message ?: e.javaClass.simpleName)
-            } finally {
-                runCatching { conn?.disconnect() }
             }
         } ?: UpdateStatus.Failed(context.localized(R.string.update_timeout))
     }
 
-    private fun parseOne(o: JSONObject) = ReleaseEntry(
-        tag = o.optString("tag_name").ifBlank { o.optString("name") },
-        url = o.optString("html_url").ifBlank { "$REPO_URL/releases" },
-        prerelease = o.optBoolean("prerelease", false),
-        draft = o.optBoolean("draft", false),
-    )
+    internal fun parseOne(o: JSONObject): ReleaseEntry {
+        val asset = pickApkAsset(o.optJSONArray("assets"))
+        return ReleaseEntry(
+            tag = o.optString("tag_name").ifBlank { o.optString("name") },
+            url = o.optString("html_url").ifBlank { "$REPO_URL/releases" },
+            prerelease = o.optBoolean("prerelease", false),
+            draft = o.optBoolean("draft", false),
+            apkUrl = asset?.url.orEmpty(),
+            apkName = asset?.name.orEmpty(),
+            apkSize = asset?.size ?: 0L,
+        )
+    }
 
-    private fun parseList(body: String): List<ReleaseEntry> {
-        val arr = org.json.JSONArray(body)
+    internal fun parseList(body: String): List<ReleaseEntry> {
+        val arr = JSONArray(body)
         return (0 until arr.length()).mapNotNull { i ->
             runCatching { parseOne(arr.getJSONObject(i)) }.getOrNull()
         }
+    }
+
+    internal data class ApkAsset(val name: String, val url: String, val size: Long)
+
+    internal fun pickApkAsset(assets: JSONArray?): ApkAsset? {
+        if (assets == null) return null
+        val candidates = (0 until assets.length()).mapNotNull { i ->
+            val a = assets.optJSONObject(i) ?: return@mapNotNull null
+            val name = a.optString("name")
+            val url = a.optString("browser_download_url")
+            if (!name.endsWith(".apk", ignoreCase = true) || !url.startsWith("https://", ignoreCase = true)) {
+                return@mapNotNull null
+            }
+            ApkAsset(name = name, url = url, size = a.optLong("size", 0L).coerceAtLeast(0L))
+        }
+        return candidates.firstOrNull { it.name.contains("arm64", ignoreCase = true) }
+            ?: candidates.firstOrNull { it.name.contains("moke-plus", ignoreCase = true) }
+            ?: candidates.firstOrNull()
     }
 
     /**

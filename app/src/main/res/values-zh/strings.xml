@@ -273,6 +273,19 @@
     <string name="update_none">暂无公开发布</string>
     <string name="update_parse_failed">无法解析版本</string>
     <string name="update_timeout">超时</string>
+    <string name="update_download_btn">下载 %1$s</string>
+    <string name="update_install_btn">安装</string>
+    <string name="update_open_release">打开下载页</string>
+    <string name="update_downloading_pct">正在下载 %1$s… %2$s / %3$s（%4$d%%）</string>
+    <string name="update_downloading_bytes">正在下载 %1$s… %2$s</string>
+    <string name="update_ready_install">%1$s 已下载完成，可立即安装。</string>
+    <string name="update_download_failed">下载失败：%1$s</string>
+    <string name="update_install_permission_hint">请在系统设置开启「允许安装未知应用」后返回，再点「安装」。</string>
+    <string name="update_install_failed">无法拉起系统安装器。</string>
+    <string name="update_network_label">更新网络</string>
+    <string name="update_network_direct">直连（不使用代理）</string>
+    <string name="update_network_pick_title">检测与下载更新所用的网络</string>
+    <string name="update_network_empty_hint">在「设置 → 网络」添加代理后，即可选择经代理检测并下载更新。</string>
 
     <!-- 后台会话通知 -->
     <string name="notif_channel_name">会话保持</string>

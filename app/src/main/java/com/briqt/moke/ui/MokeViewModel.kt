@@ -74,9 +74,12 @@ import com.briqt.moke.terminal.FontInstallState
 import com.briqt.moke.terminal.FontRepository
 import com.briqt.moke.terminal.FontSpec
 import com.briqt.moke.terminal.TerminalThemes
+import com.briqt.moke.update.AppUpdater
 import com.briqt.moke.update.UpdateChecker
+import com.briqt.moke.update.UpdateDownloadState
 import com.briqt.moke.update.UpdateInfo
 import com.briqt.moke.update.UpdateStatus
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -247,13 +250,94 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         checkUpdateSilently()   // 节流已被清零，这里立刻按新口径重查一次
     }
 
+    /** 更新检测与下载所用的代理网络 ID（空 = 直连）。 */
+    val updateNetworkId: StateFlow<String> = settings.updateNetworkId
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
+    fun setUpdateNetworkId(id: String) = viewModelScope.launch {
+        settings.setUpdateNetworkId(id)
+    }
+
+    /** 应用内 APK 下载状态（ViewModel 作用域，切页不中断）。 */
+    private val _updateDownload = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
+    val updateDownload: StateFlow<UpdateDownloadState> = _updateDownload.asStateFlow()
+    private var updateDownloadJob: Job? = null
+
+    private suspend fun resolveUpdateProxy(): NetworkEntry? {
+        val id = settings.updateNetworkId.first().trim()
+        if (id.isEmpty()) return null
+        val ready = networksState.first { it !is ListState.Loading }
+        return (ready as? ListState.Ready)?.items?.firstOrNull { it.id == id && it.kind == NetworkKind.PROXY }
+    }
+
+    /** 手动检查更新（复用当前选择的更新网络），并将最新结果落库供红点/下次打开展示。 */
+    suspend fun checkForUpdate(includeRc: Boolean): UpdateStatus {
+        val proxy = resolveUpdateProxy()
+        val status = UpdateChecker.check(
+            current = appVersion,
+            context = getApplication(),
+            includePrerelease = includeRc,
+            networks = (getApplication<Application>() as MokeApplication).networks,
+            proxy = proxy,
+        )
+        val now = System.currentTimeMillis()
+        when (status) {
+            is UpdateStatus.Available -> settings.recordUpdateCheck(now, status.latest, status.url, status.apkUrl, status.apkSize)
+            is UpdateStatus.UpToDate -> settings.recordUpdateCheck(now, "")
+            else -> Unit
+        }
+        return status
+    }
+
+    /** 启动应用内 APK 下载（若已在下载同版本则忽略）。 */
+    fun startUpdateDownload(tag: String, apkUrl: String, apkSize: Long) {
+        val cur = _updateDownload.value
+        if (cur is UpdateDownloadState.Downloading && cur.tag == tag && updateDownloadJob?.isActive == true) return
+        updateDownloadJob?.cancel()
+        _updateDownload.value = UpdateDownloadState.Downloading(tag, 0L, if (apkSize > 0L) apkSize else -1L)
+        updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val proxy = resolveUpdateProxy()
+                val app = getApplication<Application>() as MokeApplication
+                val file = AppUpdater.downloadApk(
+                    apkUrl = apkUrl,
+                    tag = tag,
+                    destDir = AppUpdater.updatesDir(app),
+                    expectedSize = apkSize,
+                    networks = app.networks,
+                    proxy = proxy,
+                    onProgress = { downloaded, total ->
+                        _updateDownload.value = UpdateDownloadState.Downloading(tag, downloaded, total)
+                    },
+                )
+                _updateDownload.value = UpdateDownloadState.Ready(tag, file)
+            } catch (e: CancellationException) {
+                _updateDownload.value = UpdateDownloadState.Idle
+                throw e
+            } catch (t: Throwable) {
+                _updateDownload.value = UpdateDownloadState.Failed(tag, t.message ?: t.javaClass.simpleName)
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _updateDownload.value = UpdateDownloadState.Idle
+    }
+
     /**
-     * 静默检查更新的结果：非空 = 远端有更新（值为 tag，如 v0.1.16），UI 据此点一个主题色小圆点。
+     * 静默检查更新的结果：非空 = 远端有更新（值为 tag，如 v0.2.6），UI 据此点一个主题色小圆点。
      * 跨启动保留（存在 DataStore），所以离线打开也还看得见上次发现的新版。
      */
-    val updateInfo: StateFlow<UpdateInfo?> = combine(settings.latestSeenTag, settings.latestSeenUrl) { tag, url ->
+    val updateInfo: StateFlow<UpdateInfo?> = combine(
+        settings.latestSeenTag,
+        settings.latestSeenUrl,
+        settings.latestSeenApkUrl,
+        settings.latestSeenApkSize,
+    ) { tag, url, apkUrl, apkSize ->
         tag.takeIf { it.isNotBlank() && UpdateChecker.isNewer(it.removePrefix("v"), appVersion) }
-            ?.let { UpdateInfo(it, url) }
+            ?.let { UpdateInfo(it, url, apkUrl, apkSize) }
     }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
@@ -270,8 +354,10 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         val now = System.currentTimeMillis()
         if (now - last < 6 * 60 * 60 * 1000L) return@launch
         val includeRc = settings.includePrerelease.first()
-        when (val r = UpdateChecker.check(appVersion, getApplication(), includeRc)) {
-            is UpdateStatus.Available -> settings.recordUpdateCheck(now, r.latest, r.url)
+        val proxy = resolveUpdateProxy()
+        val app = getApplication<Application>() as MokeApplication
+        when (val r = UpdateChecker.check(appVersion, app, includeRc, app.networks, proxy)) {
+            is UpdateStatus.Available -> settings.recordUpdateCheck(now, r.latest, r.url, r.apkUrl, r.apkSize)
             is UpdateStatus.UpToDate -> settings.recordUpdateCheck(now, "")
             else -> Unit   // 失败/超时：不记时间戳，下次启动再试；绝不打扰用户
         }
@@ -1532,6 +1618,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         repairLegacyTmuxLoginCommands()
         clearDanglingJumpsOnce()
         migrateInlineKeys()
+        viewModelScope.launch(Dispatchers.IO) { AppUpdater.cleanupCachedApks(getApplication()) }
         checkUpdateSilently()
     }
 

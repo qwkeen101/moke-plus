@@ -73,6 +73,10 @@ class SettingsStore(
     private val lastUpdateCheckKey = androidx.datastore.preferences.core.longPreferencesKey("last_update_check_at")
     private val latestSeenTagKey = stringPreferencesKey("latest_seen_tag")
     private val latestSeenUrlKey = stringPreferencesKey("latest_seen_url")
+    private val latestSeenApkUrlKey = stringPreferencesKey("latest_seen_apk_url")
+    private val latestSeenApkSizeKey = androidx.datastore.preferences.core.longPreferencesKey("latest_seen_apk_size")
+    // 更新检测与 APK 下载使用的代理网络 ID；空 = 直连。
+    private val updateNetworkIdKey = stringPreferencesKey("update_network_id")
     // 检查更新时是否把预发布版（rc）算进来。
     private val includePrereleaseKey = booleanPreferencesKey("include_prerelease")
     // 下载目录（SAF 目录树 URI，已持久化读写授权）；空=还没选过，首次下载时问一次。
@@ -235,6 +239,21 @@ class SettingsStore(
     /** 与 latestSeenTag 配对的发布页地址（rc 指向 rc 页，正式版指向正式版页；空=无记录）。 */
     val latestSeenUrl: Flow<String> = preferencesStore.data.map { prefs ->
         prefs[latestSeenUrlKey] ?: ""
+    }
+
+    /** 与 latestSeenTag 配对的 APK 下载直链（空=无附件或旧缓存）。 */
+    val latestSeenApkUrl: Flow<String> = preferencesStore.data.map { prefs ->
+        prefs[latestSeenApkUrlKey] ?: ""
+    }
+
+    /** 与 latestSeenTag 配对的 APK 字节数（0=未知）。 */
+    val latestSeenApkSize: Flow<Long> = preferencesStore.data.map { prefs ->
+        prefs[latestSeenApkSizeKey] ?: 0L
+    }
+
+    /** 更新检测与下载使用的代理网络 ID；空串表示直连。 */
+    val updateNetworkId: Flow<String> = preferencesStore.data.map { prefs ->
+        prefs[updateNetworkIdKey] ?: ""
     }
 
     /** 是否把预发布版算进"有更新"（默认关：正式用户不该被 rc 打扰）。 */
@@ -414,15 +433,32 @@ class SettingsStore(
             it[includePrereleaseKey] = enabled
             it[latestSeenTagKey] = ""
             it[latestSeenUrlKey] = ""
+            it[latestSeenApkUrlKey] = ""
+            it[latestSeenApkSizeKey] = 0L
             it[lastUpdateCheckKey] = 0L
         }
     }
 
-    suspend fun recordUpdateCheck(at: Long, tag: String, url: String = "") {
+    suspend fun setUpdateNetworkId(id: String) {
+        preferencesStore.edit {
+            it[updateNetworkIdKey] = id.trim()
+            it[lastUpdateCheckKey] = 0L
+        }
+    }
+
+    suspend fun recordUpdateCheck(
+        at: Long,
+        tag: String,
+        url: String = "",
+        apkUrl: String = "",
+        apkSize: Long = 0L,
+    ) {
         preferencesStore.edit {
             it[lastUpdateCheckKey] = at
             it[latestSeenTagKey] = tag
             it[latestSeenUrlKey] = url
+            it[latestSeenApkUrlKey] = apkUrl
+            it[latestSeenApkSizeKey] = apkSize
         }
     }
 
@@ -505,6 +541,8 @@ class SettingsStore(
             if (prefs[includePrereleaseKey] != prereleaseBefore) {
                 prefs[latestSeenTagKey] = ""
                 prefs[latestSeenUrlKey] = ""
+                prefs[latestSeenApkUrlKey] = ""
+                prefs[latestSeenApkSizeKey] = 0L
                 prefs[lastUpdateCheckKey] = 0L
             }
         }

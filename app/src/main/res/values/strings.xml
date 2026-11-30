@@ -279,6 +279,19 @@
     <string name="update_none">No public releases</string>
     <string name="update_parse_failed">Could not parse version</string>
     <string name="update_timeout">Timed out</string>
+    <string name="update_download_btn">Update %1$s</string>
+    <string name="update_install_btn">Install</string>
+    <string name="update_open_release">Release page</string>
+    <string name="update_downloading_pct">Downloading %1$s… %2$s / %3$s (%4$d%%)</string>
+    <string name="update_downloading_bytes">Downloading %1$s… %2$s</string>
+    <string name="update_ready_install">%1$s downloaded and ready to install.</string>
+    <string name="update_download_failed">Download failed: %1$s</string>
+    <string name="update_install_permission_hint">Allow installing unknown apps for moke plus, then return and tap Install.</string>
+    <string name="update_install_failed">Could not launch the system installer.</string>
+    <string name="update_network_label">Update network</string>
+    <string name="update_network_direct">Direct (no proxy)</string>
+    <string name="update_network_pick_title">Network for update checks &amp; downloads</string>
+    <string name="update_network_empty_hint">Add a proxy under Settings → Network to check and download updates through it.</string>
 
     <!-- 后台会话通知 -->
     <string name="notif_channel_name">Session keep-alive</string>

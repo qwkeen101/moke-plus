@@ -1,8 +1,14 @@
 name: Release
 
 on:
-  push:
-    tags: [ 'v*' ]
+  # Local builds upload GitHub Releases directly for fast turnaround; keep this workflow manual-only
+  # so pushing a v* tag does not duplicate a slow cloud build or collide with local releases.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.6)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -30,7 +36,7 @@ jobs:
 
       - name: Validate release metadata
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="${{ inputs.tag }}"
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] \
             || { echo "❌ 非法版本标签：$TAG"; exit 1; }
           EXPECTED_VERSION="${TAG#v}"
@@ -92,13 +98,13 @@ jobs:
       - name: Stage APKs
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/moke-${{ github.ref_name }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/moke-plus-${{ inputs.tag }}.apk"
           ls -lh dist/
 
       - name: Extract changelog section
         id: changelog
         run: |
-          TAG="${{ github.ref_name }}"; VER="${TAG#v}"
+          TAG="${{ inputs.tag }}"; VER="${TAG#v}"
           # 抽出 CHANGELOG.md 里 "## [x.y.z]" 到下一个 "## [" 之间的内容；抽不到就留空（下游回退到静态说明）。
           awk -v ver="$VER" '
             $0 ~ "^## \\[" ver "\\]" {flag=1; next}
@@ -112,11 +118,12 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          name: moke ${{ github.ref_name }}
+          tag_name: ${{ inputs.tag }}
+          name: moke plus ${{ inputs.tag }}
           # SemVer 后缀（如 -rc.1）只发布为 GitHub Pre-release，且绝不占用 Latest。
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          prerelease: ${{ contains(inputs.tag, '-') }}
+          make_latest: ${{ contains(inputs.tag, '-') && 'false' || 'true' }}
           generate_release_notes: false
-          files: dist/moke-*.apk
+          files: dist/moke-plus-*.apk
           body: |
             ${{ steps.changelog.outputs.body }}

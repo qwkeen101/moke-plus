@@ -18,7 +18,7 @@ import javax.net.SocketFactory
  * （tailnet 的 MagicDNS / 代理），本机不查 DNS——否则会泄露名字并绕过选定的网络。
  * 握手失败时向 netbridge 查这张凭据的失败原因，抛 [NetworkException]。
  */
-class NetworkSocket(private val manager: NetworkManager, private val network: NetworkEntry) : Socket() {
+open class NetworkSocket(private val manager: NetworkManager, private val network: NetworkEntry) : Socket() {
 
     /** 逻辑上的远端端口（目标端口），而不是回环 SOCKS 的端口。 */
     @Volatile private var targetPort = 0

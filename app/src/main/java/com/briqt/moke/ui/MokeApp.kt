@@ -159,6 +159,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     val tmuxSheetRequest by vm.tmuxSheet.collectAsState()
     val includePrerelease by vm.includePrerelease.collectAsState()
     val updateInfo by vm.updateInfo.collectAsState()
+    val updateNetworkId by vm.updateNetworkId.collectAsState()
+    val updateDownload by vm.updateDownload.collectAsState()
     val openSessionsRequest by vm.openSessionsRequest.collectAsState()
     val networks by vm.networks.collectAsState()
     val networkLive by vm.networkLive.collectAsState()
@@ -867,6 +869,13 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             updateInfo = updateInfo,
             includePrerelease = includePrerelease,
             onIncludePrerelease = { vm.setIncludePrerelease(it) },
+            networks = networks,
+            updateNetworkId = updateNetworkId,
+            onUpdateNetworkId = { vm.setUpdateNetworkId(it) },
+            updateDownload = updateDownload,
+            onCheckUpdate = { vm.checkForUpdate(it) },
+            onDownloadUpdate = { tag, apkUrl, apkSize -> vm.startUpdateDownload(tag, apkUrl, apkSize) },
+            onCancelDownload = { vm.cancelUpdateDownload() },
             onBack = { screen = Screen.Home; homeTab = HomeTab.Settings },
         )
     }
