@@ -98,6 +98,8 @@ class SshTransport(
                     val b = ("\r\n" + msg + "\r\n").toByteArray(StandardCharsets.UTF_8)
                     session.processToEmulator(b, b.size)
                 }
+                // 改走备用网络（或因备用更快先走备用）时也写一行，用户能看出这次实际走的是哪条。
+                connector.onRouteNotice = { msg -> feed(session, msg + "\r\n") }
                 // 建连要花几秒（DNS + TCP + 认证），主机不可达时还要等满超时。此前这段时间里
                 // 屏幕上一个字都没有，用户分不清「正在连」和「已经卡死」——mosh 侧一直有引导提示，
                 // SSH 这边补齐。

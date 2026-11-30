@@ -312,6 +312,7 @@ object RestorePlanner {
         for (raw in bundle.hosts) {
             val f = raw.copy(
                 networkId = if (raw.networkId.isNotBlank()) netMapping[raw.networkId] ?: raw.networkId else raw.networkId,
+                backupNetworkId = if (raw.backupNetworkId.isNotBlank()) netMapping[raw.backupNetworkId] ?: raw.backupNetworkId else raw.backupNetworkId,
                 keyId = if (raw.keyId.isNotBlank()) keyMapping[raw.keyId] ?: raw.keyId else raw.keyId,
             )
             val old = byId[f.id]

@@ -46,6 +46,7 @@ import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
 import com.briqt.moke.data.Subscription
 import com.briqt.moke.data.SubscriptionNode
+import com.briqt.moke.data.SubscriptionUsage
 import com.briqt.moke.data.savedSubscriptionKeys
 import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.net.SubscriptionFetcher
@@ -99,6 +100,7 @@ fun SubscriptionEditScreen(
     var url by remember(id) { mutableStateOf(base.url) }
     var defaultGroup by remember(id) { mutableStateOf(base.defaultGroup) }
     var fetched by remember(id) { mutableStateOf<List<SubscriptionNode>?>(null) }
+    var fetchedUsage by remember(id) { mutableStateOf<SubscriptionUsage?>(null) }
     var skipped by remember(id) { mutableStateOf(0) }
     var fetchError by remember(id) { mutableStateOf<String?>(null) }
     var fetching by remember(id) { mutableStateOf(false) }
@@ -138,6 +140,7 @@ fun SubscriptionEditScreen(
                     is MokeViewModel.NodeParse.Ok -> {
                         onClearLatency(pickPrefix)
                         fetched = result.nodes
+                        fetchedUsage = result.usage
                         skipped = result.skipped
                         selected = selected.filter { key -> result.nodes.any { it.key == key } }.toSet()
                     }
@@ -152,8 +155,11 @@ fun SubscriptionEditScreen(
         if (subscriptionState !is ListState.Ready) { scope.launch { targets[2].reveal(false) }; return }
         val first = listOf(nameError, urlError).indexOfFirst { it != null }
         if (first >= 0) { scope.launch { targets[first].reveal() }; return }
-        val draft = (current ?: base).copy(name = name.trim(), url = url.trim(), defaultGroup = defaultGroup.trim())
         val nodes = fetched
+        val stored = current ?: base
+        // 这次获取过就用这次的流量与到期时间（没给就是没有），没获取过保留原来的。
+        val draft = stored.copy(name = name.trim(), url = url.trim(), defaultGroup = defaultGroup.trim(),
+            usage = if (nodes != null) fetchedUsage else stored.usage)
         val add = selected - savedKeys
         submitting = true
         working = false
@@ -240,6 +246,7 @@ fun SubscriptionEditScreen(
                         val updated = if (current.updatedAt > 0) stringResource(R.string.subscription_updated_at, shortDateTime(current.updatedAt))
                             else stringResource(R.string.subscription_never_updated)
                         Text(stringResource(R.string.subscription_saved_nodes, owned.size) + " · " + updated, fontWeight = FontWeight.SemiBold)
+                        SubscriptionUsageRow(current)
                         val stale = owned.count { it.stale }
                         if (stale > 0) InfoNote(stringResource(R.string.subscription_stale_note, stale), error = true)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

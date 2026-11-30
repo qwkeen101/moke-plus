@@ -323,6 +323,10 @@ private fun SubscriptionCard(s: Subscription, saved: Int, stale: Int, onClick: (
                     else stringResource(R.string.subscription_never_updated)
                 Text(stringResource(R.string.subscription_saved_nodes, saved) + " · " + updated,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                s.usage?.let { usage ->
+                    Text(subscriptionUsageText(usage), style = MaterialTheme.typography.bodySmall,
+                        color = if (usage.expired(System.currentTimeMillis())) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (stale > 0) MokeBadge(stringResource(R.string.subscription_stale_count, stale), MaterialTheme.colorScheme.error)
             }
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,

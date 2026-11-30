@@ -41,6 +41,7 @@ class MokeApplication : Application() {
         installOomHprofDumper()
         installTerminalStatusText()
         mirrorHostKeyPolicy()
+        mirrorNetworks()
         cleanLegacyTempKeys()
         com.briqt.moke.terminal.TerminalAlerts.cancelStale(this)
         try {
@@ -69,6 +70,19 @@ class MokeApplication : Application() {
         }
         CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
             settings.backgroundWakeLock.collect { com.briqt.moke.terminal.BackgroundKeepalive.wakeLockEnabled = it }
+        }
+    }
+
+    /**
+     * 备用网络在连接线程上同步查找（见 [com.briqt.moke.net.NetworkFailover]）：后台重连、传输没有界面，
+     * 同样在进程作用域维护一份网络列表的镜像。读不出来时保留上一份，拿不到就当没有备用。
+     */
+    private fun mirrorNetworks() {
+        val store = com.briqt.moke.data.NetworkStore(this)
+        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+            store.state.collect { state ->
+                if (state is com.briqt.moke.data.ListState.Ready) com.briqt.moke.net.NetworkFailover.entries = state.items
+            }
         }
     }
 

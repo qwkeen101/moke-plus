@@ -16,6 +16,8 @@ data class Subscription(
     val defaultGroup: String = "",
     /** 最近一次成功获取的时间（epoch 毫秒）；0 = 从未。 */
     val updatedAt: Long = 0L,
+    /** 最近一次获取时服务端给的流量与到期时间；null = 没给。 */
+    val usage: SubscriptionUsage? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -23,6 +25,7 @@ data class Subscription(
         .put("url", url)
         .put("defaultGroup", defaultGroup)
         .put("updatedAt", updatedAt)
+        .apply { usage?.let { put("usage", it.toJson()) } }
 
     companion object {
         fun fromJson(o: JSONObject) = Subscription(
@@ -31,7 +34,75 @@ data class Subscription(
             url = o.optString("url"),
             defaultGroup = o.optString("defaultGroup"),
             updatedAt = o.optLong("updatedAt", 0L),
+            usage = o.optJSONObject("usage")?.let(SubscriptionUsage::fromJson),
         )
+    }
+}
+
+/**
+ * 订阅的流量与到期时间，来自订阅服务常见的 subscription-userinfo 响应头：
+ * upload=…; download=…; total=…; expire=…（流量是字节数，expire 是 Unix 秒；缺省或 0 = 长期有效）。
+ */
+data class SubscriptionUsage(
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    /** 总流量（字节）；0 = 不限或没给。 */
+    val total: Long = 0L,
+    /** 到期时间（epoch 毫秒）；0 = 长期有效或没给。 */
+    val expireAt: Long = 0L,
+) {
+    /** 已用流量（上传 + 下载，饱和相加）。 */
+    val used: Long get() = if (upload > Long.MAX_VALUE - download) Long.MAX_VALUE else upload + download
+
+    /** 剩余流量；没有总量时为 null。 */
+    val remaining: Long? get() = if (total > 0) (total - used).coerceAtLeast(0L) else null
+
+    fun expired(nowMillis: Long): Boolean = expireAt in 1..nowMillis
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("upload", upload)
+        .put("download", download)
+        .put("total", total)
+        .put("expireAt", expireAt)
+
+    companion object {
+        private val KEYS = setOf("upload", "download", "total", "expire")
+
+        /** 大于它的 expire 按毫秒理解（个别面板直接给毫秒）。 */
+        private const val MILLIS_THRESHOLD = 100_000_000_000L
+
+        fun fromJson(o: JSONObject) = SubscriptionUsage(
+            upload = o.optLong("upload").coerceAtLeast(0L),
+            download = o.optLong("download").coerceAtLeast(0L),
+            total = o.optLong("total").coerceAtLeast(0L),
+            expireAt = o.optLong("expireAt").coerceAtLeast(0L),
+        )
+
+        /** 解析响应头的值；一个认识的字段都没有时返回 null。数值可以带小数（有的面板这样给）。 */
+        fun parse(header: String?): SubscriptionUsage? {
+            if (header.isNullOrBlank() || header.length > 1024) return null
+            val values = HashMap<String, Long>()
+            for (part in header.split(';', ',')) {
+                val pair = part.split('=', limit = 2)
+                if (pair.size != 2) continue
+                val key = pair[0].trim().lowercase()
+                if (key !in KEYS) continue
+                val number = pair[1].trim().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 } ?: continue
+                values[key] = number.toLong()
+            }
+            if (values.isEmpty()) return null
+            val expire = values["expire"] ?: 0L
+            return SubscriptionUsage(
+                upload = values["upload"] ?: 0L,
+                download = values["download"] ?: 0L,
+                total = values["total"] ?: 0L,
+                expireAt = when {
+                    expire <= 0L -> 0L
+                    expire > MILLIS_THRESHOLD -> expire
+                    else -> expire * 1000L
+                },
+            )
+        }
     }
 }
 

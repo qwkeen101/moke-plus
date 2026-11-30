@@ -43,6 +43,7 @@ import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
 import com.briqt.moke.data.Subscription
 import com.briqt.moke.data.SubscriptionNode
+import com.briqt.moke.data.SubscriptionUsage
 import com.briqt.moke.data.subscriptionNodes
 import com.briqt.moke.data.Route
 import com.briqt.moke.data.clearDanglingJumps
@@ -58,6 +59,7 @@ import com.briqt.moke.data.migrateInlineKeysLocked
 import com.briqt.moke.net.NetworkException
 import com.briqt.moke.net.NetworkManager
 import com.briqt.moke.net.NetworkRecovery
+import com.briqt.moke.net.NetworkFailover
 import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.net.NodeLatencyTester
 import com.briqt.moke.net.SubscriptionException
@@ -369,13 +371,29 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     fun clearImportSuccess() { _importSuccess.value = null }
 
     suspend fun saveHost(host: Host, editing: Boolean): StoreResult<Host> = sessions.tmuxMemoryMutex.withLock {
+        val previous = hosts.value.firstOrNull { it.id == host.id }
         val committed = store.commit(host, editing)
+        if (committed is StoreResult.Saved) carryFingerprintOnSwap(previous, committed.value)
         if (committed is StoreResult.Saved && (committed.value.privateKeyPem.isNotEmpty() || committed.value.passphrase.isNotEmpty())) {
             migrateInlineKeysLocked(store, keyStore)
             val migrated = (store.state.first() as? ListState.Ready)?.items?.firstOrNull { it.id == committed.value.id }
             if (migrated != null) return@withLock StoreResult.Saved(migrated)
         }
         committed
+    }
+
+    /**
+     * 交换主用与备用网络时，指纹跟着走：两条路连的是同一台服务器（故障切换本来就按主网络的
+     * 命名空间校验指纹），换个主网络不该再弹一次「确认指纹」。只补新键，不覆盖已有的。
+     */
+    private fun carryFingerprintOnSwap(old: Host?, saved: Host) {
+        if (old == null || old.networkId == saved.networkId || saved.backupNetworkId != old.networkId) return
+        if (old.host != saved.host || old.port != saved.port) return
+        val from = old.fingerprintNamespace ?: return
+        val to = saved.fingerprintNamespace ?: return
+        val fingerprint = knownHosts.stored(KnownHosts.idOf(old.host, old.port, from)) ?: return
+        val target = KnownHosts.idOf(saved.host, saved.port, to)
+        if (knownHosts.stored(target) == null) knownHosts.store(target, fingerprint)
     }
 
     fun save(host: Host) = viewModelScope.launch {
@@ -598,7 +616,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 解析结果：节点（带订阅里的身份）与跳过的数量，或一句给人看的失败原因。 */
     sealed interface NodeParse {
-        data class Ok(val nodes: List<SubscriptionNode>, val skipped: Int) : NodeParse
+        /** [usage]：订阅地址返回的流量与到期时间（粘贴的链接没有）。 */
+        data class Ok(val nodes: List<SubscriptionNode>, val skipped: Int, val usage: SubscriptionUsage? = null) : NodeParse
         data class Failed(val message: String) : NodeParse
     }
 
@@ -621,12 +640,15 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 获取并解析订阅。订阅地址走手机自己的网络；失败原因里不带地址。 */
     suspend fun fetchSubscription(url: String): NodeParse = withContext(Dispatchers.IO) {
-        val text = try {
-            SubscriptionFetcher.fetch(url)
+        val fetched = try {
+            SubscriptionFetcher.fetchWithUsage(url)
         } catch (e: SubscriptionException) {
             return@withContext NodeParse.Failed(subscriptionFailureText(e))
         }
-        parseNodes(text)
+        when (val parsed = parseNodes(fetched.text)) {
+            is NodeParse.Ok -> parsed.copy(usage = fetched.usage)
+            is NodeParse.Failed -> parsed
+        }
     }
 
     private fun subscriptionFailureText(e: SubscriptionException): String = when (e.reason) {
@@ -668,7 +690,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         if (parsed is NodeParse.Failed) return SubscriptionUpdate(false, parsed.message)
         parsed as NodeParse.Ok
         val result = sessions.tmuxMemoryMutex.withLock {
-            networkStore.refreshSubscription(subscription.id, parsed.nodes, System.currentTimeMillis())
+            networkStore.refreshSubscription(subscription.id, parsed.nodes, System.currentTimeMillis(), parsed.usage)
         }
         return when (result) {
             is StoreResult.Failed -> SubscriptionUpdate(false, str(R.string.store_save_failed) + "\n" + str(storeFailureMessage(result.reason)))
@@ -706,6 +728,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
                 NodeLatency.Failed("INTERNAL")
             }
             _latency.update { it + (key to result) }
+            // 已保存的代理：结果也给「自动走延迟低的」用（见 NetworkFailover）。
+            if (key == entry.id) NetworkFailover.record(entry, result)
         }
     }
 

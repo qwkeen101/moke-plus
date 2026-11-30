@@ -2,6 +2,7 @@ package com.briqt.moke.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -106,5 +107,30 @@ class SubscriptionTest {
         assertEquals("HK (3)", uniqueNetworkName("HK", taken))
         assertEquals("node", uniqueNetworkName(" ", taken))
         assertTrue("hk (3)" in taken)
+    }
+
+    @Test fun `subscription-userinfo is parsed into traffic and expiry`() {
+        val u = SubscriptionUsage.parse("upload=1073741824; download=2147483648; total=10737418240; expire=1796515200")!!
+        assertEquals(3221225472L, u.used)
+        assertEquals(7516192768L, u.remaining)
+        assertEquals(1796515200_000L, u.expireAt)
+        assertFalse(u.expired(1_700_000_000_000L))
+        assertTrue(u.expired(1_800_000_000_000L))
+    }
+
+    @Test fun `subscription-userinfo tolerates decimals, missing fields and noise`() {
+        assertEquals(SubscriptionUsage(upload = 12, total = 100), SubscriptionUsage.parse("upload=12.7, total=100, foo=bar, expire=0"))
+        assertEquals(1796515200_000L, SubscriptionUsage.parse("expire=1796515200000")!!.expireAt)
+        assertNull(SubscriptionUsage.parse("foo=bar"))
+        assertNull(SubscriptionUsage.parse(""))
+        assertNull(SubscriptionUsage.parse(null))
+        assertNull(SubscriptionUsage(total = 0).remaining)
+        assertEquals(0L, SubscriptionUsage(upload = 80, download = 40, total = 100).remaining)
+    }
+
+    @Test fun `usage survives the subscription JSON round trip`() {
+        val withUsage = sub.copy(usage = SubscriptionUsage(1, 2, 3, 4_000))
+        assertEquals(withUsage, Subscription.fromJson(withUsage.toJson()))
+        assertNull(Subscription.fromJson(sub.toJson()).usage)
     }
 }

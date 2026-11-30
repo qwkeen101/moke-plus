@@ -124,4 +124,23 @@
     <string name="subscription_url_invalid">Enter an http:// or https:// address.</string>
     <string name="subscriptions_unreadable">Saved subscriptions can\'t be read.</string>
     <string name="net_err_invalid_config">The settings of “%1$s” are invalid. Open it on the Network page and check its fields.</string>
+    <!-- 备用网络与订阅到期 -->
+    <string name="host_backup_network">Backup network</string>
+    <string name="host_backup_none">No backup</string>
+    <string name="host_backup_none_desc">Only use the network above</string>
+    <string name="host_backup_missing">Backup deleted</string>
+    <string name="host_backup_hint">If the network above is unreachable, connections switch to the backup automatically.</string>
+    <string name="host_backup_swap">Swap primary and backup</string>
+    <string name="host_prefer_faster">Use the faster one automatically</string>
+    <string name="host_prefer_faster_hint">When the backup is clearly faster, new connections and reconnects try it first</string>
+    <string name="host_prefer_faster_nodes_only">Only VLESS, Hysteria2 and Trojan nodes can be latency-tested; other proxies switch only when unreachable.</string>
+    <string name="host_backup_no_udp">Backup “%1$s” cannot carry mosh UDP, so mosh will not switch to it.</string>
+    <string name="net_failover_to">%1$s is unreachable, switching to backup %2$s</string>
+    <string name="net_prefer_backup">Backup %1$s is faster, trying it first</string>
+    <string name="subscription_usage_title">Subscription expiry</string>
+    <string name="subscription_expires_on">Expires %1$s</string>
+    <string name="subscription_expired_on">Expired %1$s</string>
+    <string name="subscription_no_expiry">No expiry</string>
+    <string name="subscription_traffic_left">%1$s left</string>
+    <string name="subscription_traffic_used">%1$s used</string>
 </resources>

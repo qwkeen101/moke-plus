@@ -8,7 +8,10 @@ import com.briqt.moke.data.Host
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.localized
+import com.briqt.moke.net.NetworkFailover
 import com.briqt.moke.net.NetworkSocketFactory
+import com.briqt.moke.net.NodeLatency
+import com.briqt.moke.net.worthFailover
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
@@ -19,6 +22,7 @@ import java.io.IOException
 import java.io.StringReader
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 建连 + 认证 + 跳板 + TOFU 的唯一实现。
@@ -37,6 +41,12 @@ class SshConnector(
     private val appContext = context.applicationContext
 
     /**
+     * 改走备用网络、或因备用更快而先走备用时的一行提示。终端把它写进屏幕；没有屏幕的调用方
+     * （文件传输等）不接也行——这不是错误，不能当成失败原因。
+     */
+    @Volatile var onRouteNotice: (String) -> Unit = {}
+
+    /**
      * 新建一个未连接的客户端（含 TOFU 校验器）。[heartbeat] 供长连接用，短连接不必。
      *
      * [awaitsTrust]=首连要弹指纹确认：主机密钥校验发生在握手中间、会同步等用户点按钮，而 sshj
@@ -49,6 +59,8 @@ class SshConnector(
         network: NetworkEntry? = null,
         /** 经网络时实际拨的地址（mosh 引导用 tailnet 内已解析的 IP）；主机密钥仍按主机名校验与记录。 */
         dialHost: String? = null,
+        /** 指纹命名空间（见 KnownHosts.idOf）：主机配置的网络 id；改走备用网络时仍用主网络的。 */
+        namespace: String? = network?.id,
     ): SSHClient {
         val config = DefaultConfig().apply {
             if (heartbeat) keepAliveProvider = KeepAliveProvider.HEARTBEAT
@@ -65,13 +77,13 @@ class SshConnector(
             if (network != null) {
                 socketFactory = NetworkSocketFactory((appContext as MokeApplication).networks, network)
             }
-            addHostKeyVerifier(MokeHostKeyVerifier(KnownHosts(appContext), appContext, onNotice, network?.id))
+            addHostKeyVerifier(MokeHostKeyVerifier(KnownHosts(appContext), appContext, onNotice, namespace))
         }
     }
 
     /** 这台主机的密钥还没被信任过，因而这次连接会停下来等用户确认。 */
-    private fun awaitsTrust(host: Host, network: NetworkEntry?): Boolean =
-        !HostKeyPrompt.autoTrust && KnownHosts(appContext).stored(KnownHosts.idOf(host.host, host.port, network?.id)) == null
+    private fun awaitsTrust(host: Host, namespace: String?): Boolean =
+        !HostKeyPrompt.autoTrust && KnownHosts(appContext).stored(KnownHosts.idOf(host.host, host.port, namespace)) == null
 
     /**
      * 连上 [host] 并完成认证；[jumpHost] 非空时先连它、再经 direct-tcpip 到目标。
@@ -80,6 +92,9 @@ class SshConnector(
      *
      * 返回值里的 [Connected.jump] 必须与 [Connected.client] 一起关闭——跳板连接是目标连接的
      * 载体，先关它目标连接立刻断。
+     *
+     * 第一跳主机配了备用网络时（见 NetworkFailover）：[network] 在网络层不通、或连 SSH 版本串都没收到，
+     * 就接着走备用；开了「自动走延迟低的」且备用明显更快时先走备用。实际走的网络见 [Connected.network]。
      */
     fun connect(
         host: Host,
@@ -89,16 +104,61 @@ class SshConnector(
         /** 见 [newClient]；只用于不经跳板机、直接经网络的连接。 */
         dialHost: String? = null,
         authOwner: TailscaleSshAuth.Owner? = null,
+        /** false = 只走 [network]，不按主机的备用网络切换（mosh 的 UDP 中继已经定好了走哪条）。 */
+        failover: Boolean = true,
     ): Connected {
         // Validate before creating either client (including KnownHosts / socket-factory side effects).
         if (!validTailscaleSshRoute(host, jumpHost, network)) {
             throw IOException(appContext.localized(R.string.tailscale_ssh_auth_invalid_route))
         }
+        val firstHop = jumpHost ?: host
+        // 指纹按主机配置的网络记：改走备用连的还是同一台服务器，换条路就要求重新确认只会让人麻木；
+        // 备用若真被引到了别的机器，指纹对不上照样会拦下。
+        val namespace = network?.let { firstHop.networkId.ifBlank { it.id } }
+        val candidates = if (failover) NetworkFailover.candidates(firstHop, network, ::probe) else listOf(network)
+        if (candidates.size > 1 && candidates.first() != network) {
+            candidates.first()?.let { onRouteNotice(appContext.localized(R.string.net_prefer_backup, it.name)) }
+        }
+        for ((index, candidate) in candidates.withIndex()) {
+            val firstHopClient = AtomicReference<SSHClient?>()
+            try {
+                return connectOnce(host, jumpHost, candidate, namespace, heartbeat, dialHost, authOwner, firstHopClient)
+            } catch (t: Throwable) {
+                val next = candidates.getOrNull(index + 1) ?: throw t
+                // 换路只看网络这一层：网络报错，或第一跳连 SSH 版本串都没收到（节点握手成功、流却不通）。
+                // 认证失败、主机密钥被拒都发生在收到版本串之后，不会换路。
+                val unreached = candidate != null &&
+                    runCatching { firstHopClient.get()?.transport?.serverVersion }.getOrNull() == null
+                if (!t.worthFailover() && !(unreached && t is IOException)) throw t
+                onRouteNotice(appContext.localized(R.string.net_failover_to, candidate?.name.orEmpty(), next.name))
+            }
+        }
+        throw IllegalStateException("no network candidate")
+    }
+
+    /** 建连前现测节点延迟（只在开了「自动走延迟低的」且没有新鲜结果时）。 */
+    private fun probe(e: NetworkEntry): NodeLatency =
+        (appContext as MokeApplication).networks.measureLatency(e, NetworkFailover.QUICK_TEST_MS)
+
+    private fun connectOnce(
+        host: Host,
+        jumpHost: Host?,
+        network: NetworkEntry?,
+        namespace: String?,
+        heartbeat: Boolean,
+        dialHost: String?,
+        authOwner: TailscaleSshAuth.Owner?,
+        firstHopClient: AtomicReference<SSHClient?>,
+    ): Connected {
         val direct = if (jumpHost == null) network else null
-        val client = newClient(heartbeat, awaitsTrust(host, direct), direct, dialHost.takeIf { direct != null })
+        val directNamespace = namespace.takeIf { direct != null }
+        val client = newClient(heartbeat, awaitsTrust(host, directNamespace), direct, dialHost.takeIf { direct != null }, directNamespace)
+        if (jumpHost == null) firstHopClient.set(client)
         val (_, jump) = connectSshOwned(
             target = client,
-            createJump = jumpHost?.let { h -> { newClient(heartbeat, awaitsTrust(h, network), network) } },
+            createJump = jumpHost?.let { h ->
+                { newClient(heartbeat, awaitsTrust(h, namespace), network, namespace = namespace).also { firstHopClient.set(it) } }
+            },
             connectJump = { it.connect(jumpHost!!.host, jumpHost.port) },
             authenticateJump = { authenticate(it, jumpHost!!, authOwner) },
             connectTarget = { j ->
@@ -112,7 +172,7 @@ class SshConnector(
             configureClientHeartbeat(client)
             jump?.let(::configureClientHeartbeat)
         }
-        return Connected(client, jump)
+        return Connected(client, jump, network)
     }
 
     /** 短生命周期连接：块执行完即断开（mosh 控制通道、一次性 SFTP 操作）。 */
@@ -164,8 +224,8 @@ class SshConnector(
         }
     }
 
-    /** 一次连接的全部句柄。[close] 幂等，顺序固定为先目标后跳板。 */
-    class Connected(val client: SSHClient, val jump: SSHClient?) : AutoCloseable {
+    /** 一次连接的全部句柄。[close] 幂等，顺序固定为先目标后跳板。[network] 是第一跳实际走的网络（可能是备用）。 */
+    class Connected(val client: SSHClient, val jump: SSHClient?, val network: NetworkEntry? = null) : AutoCloseable {
         private val closed = AtomicBoolean()
         private val socketsClosed = AtomicBoolean()
 

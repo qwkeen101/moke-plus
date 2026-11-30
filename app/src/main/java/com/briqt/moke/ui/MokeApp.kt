@@ -440,6 +440,9 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 keyState = keysState,
                 keyEditor = { initial, mode, onClose -> keyEditor(initial, mode, onClose) },
                 loadDevices = vm::tailnetDevices,
+                latency = nodeLatency,
+                onTestLatency = { list -> vm.testLatency(list.map { it.id to it }) },
+                subscriptions = (subscriptionsState as? ListState.Ready)?.items.orEmpty(),
             )
         }
 

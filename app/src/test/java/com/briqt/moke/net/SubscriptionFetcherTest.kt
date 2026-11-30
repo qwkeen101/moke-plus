@@ -1,5 +1,6 @@
 package com.briqt.moke.net
 
+import com.briqt.moke.data.SubscriptionUsage
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
@@ -69,6 +70,24 @@ class SubscriptionFetcherTest {
                 assertEquals(403, e.httpCode)
             }
             assertEquals(SubscriptionFetcher.USER_AGENTS, seen)
+        }
+    }
+
+    @Test fun `reads traffic and expiry from subscription-userinfo`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/sub") { exchange ->
+            exchange.responseHeaders.add("Subscription-Userinfo", "upload=1; download=2; total=10; expire=1796515200")
+            val bytes = "vless://ok".toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val fetched = SubscriptionFetcher.fetchWithUsage("http://127.0.0.1:${server.address.port}/sub")
+            assertEquals("vless://ok", fetched.text)
+            assertEquals(SubscriptionUsage(1, 2, 10, 1796515200_000L), fetched.usage)
+        } finally {
+            server.stop(0)
         }
     }
 }

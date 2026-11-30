@@ -31,6 +31,13 @@ data class Host(
     /** 网络：引用一个 [NetworkEntry] 的 id（空=直连）。选了跳板机时不生效（第一跳用跳板机自己的网络）。 */
     val networkId: String = "",
     /**
+     * 备用网络（空=无）：[networkId] 是代理 / 节点时，它在网络层不通就改走这个代理 / 节点。
+     * 与 [networkId] 一样，选了跳板机时不生效（跳板机自己的备用才算）。引用的条目被删掉时视为没有备用，不拒连。
+     */
+    val backupNetworkId: String = "",
+    /** 自动走延迟低的：备用明显更快时，新连、重连先走备用（规则见 net 包的 NetworkFailover）。 */
+    val preferFasterNetwork: Boolean = false,
+    /**
      * 协议级启动命令（空=远端默认 login shell）。与 [loginCommand] 语义不同：
      * 这条由 SSH `exec` / `mosh-server -- …` 直接启动（Windows 主机指定 cmd/powershell/wsl 靠它），
      * 而 [loginCommand] 是 shell 起来之后往 PTY 里敲的一行。
@@ -106,6 +113,8 @@ data class Host(
         put("useMosh", useMosh)
         put("jumpHostId", jumpHostId)
         put("networkId", networkId)
+        put("backupNetworkId", backupNetworkId)
+        put("preferFasterNetwork", preferFasterNetwork)
         put("startupCommand", startupCommand)
         put("loginCommand", loginCommand)
         put("group", group)
@@ -132,6 +141,8 @@ data class Host(
             useMosh = o.optBoolean("useMosh", false),
             jumpHostId = o.optString("jumpHostId", ""),
             networkId = o.optString("networkId", ""),
+            backupNetworkId = o.optString("backupNetworkId", ""),
+            preferFasterNetwork = o.optBoolean("preferFasterNetwork", false),
             startupCommand = o.optString("startupCommand", ""),
             loginCommand = o.optString("loginCommand", ""),
             group = o.optString("group", ""),

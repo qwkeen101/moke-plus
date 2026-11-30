@@ -16,7 +16,7 @@
 
 - **SSH / mosh**: password, SSH key (unified management, on-device generation, and multi-format import) and Tailscale SSH identity authentication, host-key fingerprint confirmation, SSH jump hosts, and per-host startup commands.
 - **Built-in Tailscale**: select visible devices in the app or connect using Tailscale IP addresses and MagicDNS hostnames, with support for official and self-hosted control servers. The userspace client does not use the system VPN slot.
-- **Proxies**: HTTP / HTTPS / SOCKS4 / SOCKS5 proxies and VLESS / Hysteria2 / Trojan nodes (manual entry, share links or subscriptions, with end-to-end latency tests), selectable per host. Only connections that select a proxy use it; the system network is not changed.
+- **Proxies**: HTTP / HTTPS / SOCKS4 / SOCKS5 proxies and VLESS / Hysteria2 / Trojan nodes (manual entry, share links or subscriptions, with end-to-end latency tests and subscription expiry / remaining traffic), selectable per host, with an optional backup network per host that takes over when the primary is unreachable or, optionally, when it is clearly faster. Only connections that select a proxy use it; the system network is not changed.
 - **Sessions & tmux**: multiple sessions, background connections, remote tmux session management, and port forwarding that listens only on the device's loopback interface.
 - **Files**: SFTP browsing, uploads and downloads with resume, and sending file paths to the terminal.
 - **Terminal**: customizable bottom extra keys and key combos, IME input, text-block input, links, clipboard and notification support, fonts and color schemes, and English / Chinese interfaces.

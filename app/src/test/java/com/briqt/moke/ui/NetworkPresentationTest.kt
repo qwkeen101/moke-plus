@@ -91,4 +91,12 @@ class NetworkPresentationTest {
             assertEquals(label, tailnetPhaseLabelRes(phase, 2))
         }
     }
+
+    @Test fun `traffic sizes use 1024 steps and short decimals`() {
+        assertEquals("512 B", formatBytes(512))
+        assertEquals("1 KB", formatBytes(1024))
+        assertEquals("1.5 MB", formatBytes(1536L * 1024))
+        assertEquals("3.5 GB", formatBytes(3584L * 1024 * 1024))
+        assertEquals("120 GB", formatBytes(120L * 1024 * 1024 * 1024))
+    }
 }

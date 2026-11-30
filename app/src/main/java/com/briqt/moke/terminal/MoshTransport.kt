@@ -9,9 +9,11 @@ import com.briqt.moke.MokeApplication
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.net.NetworkException
+import com.briqt.moke.net.NetworkFailover
 import com.briqt.moke.net.UdpRelay
 import com.briqt.moke.net.connectFailureText
 import com.briqt.moke.net.networkException
+import com.briqt.moke.net.worthFailover
 import com.termux.terminal.JNI
 import com.termux.terminal.TerminalScrollToken
 import com.termux.terminal.TerminalSession
@@ -66,9 +68,16 @@ class MoshTransport(
         if (closed) return null
         // Never register this short-lived owner in data resources or the reusable control slot.
         return runCatching {
-            execTmuxOwned(SshConnector(appContext), host, jumpHost, network, command, bootstrapDialHost)
+            execTmuxOwned(SshConnector(appContext), host, jumpHost, activeNetwork, command, bootstrapDialHost, failover = !relayPinned)
         }.getOrNull()
     }
+
+    /**
+     * 第一跳实际走的网络：开 UDP 中继时可能改走了主机的备用网络（见 NetworkFailover）。
+     * 中继开好后 SSH 引导、控制连接都固定走同一条，UDP 与 SSH 不分两路。
+     */
+    @Volatile private var activeNetwork: NetworkEntry? = network
+    @Volatile private var relayPinned = false
 
     /** 本次交给 `mosh-server … -- …` 的程序；null=远端默认 shell。 */
     private val effectiveStartup: String? = startupCommand?.takeIf { it.isNotBlank() }
@@ -121,14 +130,36 @@ class MoshTransport(
                 // 远端什么都还没起；再引导，拿到端口与密钥后才开始转发。有跳板机时 UDP 照旧直达目标。
                 val udpNetwork = network?.takeIf { jumpHost == null }
                 if (udpNetwork != null) {
-                    feed(session, "\r\n" + appContext.localized(R.string.net_via, udpNetwork.name))
-                    // tailnet：解析一次得到字面 IP，SSH 引导与中继共用（mosh-server -s 绑定 SSH 到达的地址）。
-                    val target = if (udpNetwork.kind == NetworkKind.TAILSCALE) {
-                        networks.resolveTarget(udpNetwork, host.host, host.port).also { bootstrapDialHost = it }
-                    } else {
-                        host.host // SOCKS5 代理自行解析（ATYP=3）。
+                    // 主机配了备用网络时：主网络开不了中继（不通、不能转 UDP）就在备用上开；
+                    // 开了「自动走延迟低的」且备用明显更快时先试备用。只考虑能转 UDP 的。
+                    val planned = NetworkFailover.candidates(host, udpNetwork) {
+                        networks.measureLatency(it, NetworkFailover.QUICK_TEST_MS)
+                    }.filterNotNull()
+                    val candidates = planned.filter { it.kind == NetworkKind.TAILSCALE || it.proxyType.carriesUdp }.ifEmpty { planned }
+                    if (candidates.size > 1 && candidates.first() != udpNetwork) {
+                        feed(session, "\r\n" + appContext.localized(R.string.net_prefer_backup, candidates.first().name))
                     }
-                    val acquired = networks.openRelay(udpNetwork, target)
+                    var acquired: UdpRelay? = null
+                    for ((index, candidate) in candidates.withIndex()) {
+                        feed(session, "\r\n" + appContext.localized(R.string.net_via, candidate.name))
+                        try {
+                            // tailnet：解析一次得到字面 IP，SSH 引导与中继共用（mosh-server -s 绑定 SSH 到达的地址）。
+                            val target = if (candidate.kind == NetworkKind.TAILSCALE) {
+                                networks.resolveTarget(candidate, host.host, host.port).also { bootstrapDialHost = it }
+                            } else {
+                                host.host // 代理 / 节点自行解析（SOCKS5 ATYP=3）。
+                            }
+                            acquired = networks.openRelay(candidate, target)
+                            activeNetwork = candidate
+                            relayPinned = true
+                            break
+                        } catch (t: Throwable) {
+                            val next = candidates.getOrNull(index + 1)
+                            if (next == null || closed || !t.worthFailover()) throw t
+                            feed(session, "\r\n" + appContext.localized(R.string.net_failover_to, candidate.name, next.name))
+                        }
+                    }
+                    if (acquired == null) error("no UDP relay")
                     relay.set(acquired)
                     resources.own(acquired) {
                         relay.compareAndSet(it, null)
@@ -150,7 +181,7 @@ class MoshTransport(
                         )
                     )
                 tmuxNonce = bootstrap.nonce
-                relay.get()?.let { networks.startRelay(it, udpNetwork!!, connect.port, connect.key) }
+                relay.get()?.let { networks.startRelay(it, requireNotNull(activeNetwork), connect.port, connect.key) }
                 feed(session, appContext.localized(R.string.mosh_client_starting, connect.port) + "\r\n")
                 val clientHost = if (relay.get() != null) "127.0.0.1" else host.host
                 val clientPort = relay.get()?.localPort ?: connect.port
@@ -283,7 +314,10 @@ class MoshTransport(
         // Not an authentication key, and deliberately independent of the tmux owner nonce.
         val instanceNonce = java.util.UUID.randomUUID().toString().replace("-", "")
         return bootstrapOperation.run(
-            connect = { SshConnector(appContext).connect(host, jumpHost, network, dialHost = bootstrapDialHost, authOwner = authenticationOwner) },
+            connect = {
+                SshConnector(appContext).connect(host, jumpHost, activeNetwork, dialHost = bootstrapDialHost,
+                    authOwner = authenticationOwner, failover = !relayPinned)
+            },
             prepare = { connected ->
                 val startup = tmuxStartup(effectiveStartup, observerNonce, tmuxScripts) { supportsTmuxObserver(connected.client) }
                 tmuxObserverCapability = startup.capability
@@ -319,8 +353,8 @@ class MoshTransport(
         Thread({
             runCatching {
                 execTmuxOwned(
-                    SshConnector(appContext), host, jumpHost, network,
-                    MoshOrphanGuard.cleanupCommand(identity), bootstrapDialHost,
+                    SshConnector(appContext), host, jumpHost, activeNetwork,
+                    MoshOrphanGuard.cleanupCommand(identity), bootstrapDialHost, failover = !relayPinned,
                 )
             }
         }, "moke-mosh-orphan").start()
@@ -394,7 +428,8 @@ class MoshTransport(
     private fun controlClient(): SSHClient {
         control?.takeIf { it.client.isConnected && it.client.isAuthenticated }?.let { return it.client }
         closeControl()
-        val c = SshConnector(appContext).connect(host, jumpHost, network, heartbeat = true, dialHost = bootstrapDialHost, authOwner = authenticationOwner)
+        val c = SshConnector(appContext).connect(host, jumpHost, activeNetwork, heartbeat = true, dialHost = bootstrapDialHost,
+            authOwner = authenticationOwner, failover = !relayPinned)
         control = c
         if (closed) {
             closeControl()

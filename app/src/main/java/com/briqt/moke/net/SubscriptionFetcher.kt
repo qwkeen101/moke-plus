@@ -1,5 +1,6 @@
 package com.briqt.moke.net
 
+import com.briqt.moke.data.SubscriptionUsage
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import okhttp3.HttpUrl
@@ -11,6 +12,9 @@ import okhttp3.Request
 enum class SubscriptionFailure { INVALID_URL, HTTP, NETWORK, TOO_LARGE, EMPTY, UNREADABLE }
 
 class SubscriptionException(val reason: SubscriptionFailure, val httpCode: Int = 0) : IOException(reason.name)
+
+/** 一次获取的结果：正文和 subscription-userinfo 头里的流量 / 到期时间（没给为 null）。 */
+class FetchedSubscription(val text: String, val usage: SubscriptionUsage?)
 
 /**
  * 订阅地址直接走手机自己的网络（不经任何代理，也不改系统网络）。
@@ -41,7 +45,10 @@ object SubscriptionFetcher {
     fun validUrl(text: String): Boolean = text.trim().toHttpUrlOrNull() != null && text.trim().length <= 8192
 
     /** 阻塞调用。遇到 403 / 406 时自动尝试其他常见客户端 User-Agent。 */
-    fun fetch(url: String): String {
+    fun fetch(url: String): String = fetchWithUsage(url).text
+
+    /** 同 [fetch]，另外读出 subscription-userinfo 头（流量与到期时间）。 */
+    fun fetchWithUsage(url: String): FetchedSubscription {
         val initial = url.trim().takeIf { it.length <= 8192 }?.toHttpUrlOrNull()
             ?: throw SubscriptionException(SubscriptionFailure.INVALID_URL)
         var lastError: SubscriptionException? = null
@@ -59,7 +66,7 @@ object SubscriptionFetcher {
         throw lastError ?: SubscriptionException(SubscriptionFailure.HTTP, 403)
     }
 
-    private fun fetchOnce(initial: HttpUrl, userAgent: String): String {
+    private fun fetchOnce(initial: HttpUrl, userAgent: String): FetchedSubscription {
         var target = initial
         repeat(MAX_REDIRECTS + 1) {
             val request = Request.Builder()
@@ -81,16 +88,18 @@ object SubscriptionFetcher {
     }
 
     private const val MAX_REDIRECTS = 5
+    private const val USERINFO_HEADER = "subscription-userinfo"
 
-    private fun read(response: okhttp3.Response): String {
+    private fun read(response: okhttp3.Response): FetchedSubscription {
         response.use { r ->
             if (!r.isSuccessful) throw SubscriptionException(SubscriptionFailure.HTTP, r.code)
+            val usage = SubscriptionUsage.parse(r.header(USERINFO_HEADER))
             val source = r.body.source()
             try {
                 if (source.request(MAX_BYTES + 1)) throw SubscriptionException(SubscriptionFailure.TOO_LARGE)
                 val text = source.buffer.readUtf8()
                 if (text.isBlank()) throw SubscriptionException(SubscriptionFailure.EMPTY)
-                return text
+                return FetchedSubscription(text, usage)
             } catch (e: SubscriptionException) {
                 throw e
             } catch (_: IOException) {

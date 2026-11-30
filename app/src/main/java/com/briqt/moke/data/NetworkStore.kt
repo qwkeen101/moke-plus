@@ -92,7 +92,8 @@ class NetworkStore internal constructor(
         fetchedAt: Long = 0L,
     ): StoreResult<Pair<Subscription, SubscriptionMerge?>> = transact { txn ->
         val entry = if (nodes != null) subscription.copy(updatedAt = fetchedAt) else {
-            subscription.copy(updatedAt = txn.subscriptions.firstOrNull { it.id == subscription.id }?.updatedAt ?: subscription.updatedAt)
+            val stored = txn.subscriptions.firstOrNull { it.id == subscription.id }
+            subscription.copy(updatedAt = stored?.updatedAt ?: subscription.updatedAt, usage = stored?.usage ?: subscription.usage)
         }
         when (val prepared = prepareSubscriptionEdit(txn.subscriptions, entry, editing)) {
             is StoreResult.Failed -> prepared
@@ -106,11 +107,17 @@ class NetworkStore internal constructor(
     }
 
     /** 更新订阅：只刷新已保存的节点，消失的做标记；不新增任何节点。 */
-    suspend fun refreshSubscription(id: String, nodes: List<SubscriptionNode>, fetchedAt: Long): StoreResult<SubscriptionMerge> = transact { txn ->
+    suspend fun refreshSubscription(
+        id: String,
+        nodes: List<SubscriptionNode>,
+        fetchedAt: Long,
+        /** 这次获取时服务端给的流量与到期时间；没给就清掉旧的，免得显示过时的到期日。 */
+        usage: SubscriptionUsage? = null,
+    ): StoreResult<SubscriptionMerge> = transact { txn ->
         val subscription = txn.subscriptions.firstOrNull { it.id == id } ?: return@transact StoreResult.Failed(StoreFailure.MISSING)
         val merge = mergeSubscription(txn.networks, subscription, nodes)
         txn.networks = merge.items
-        txn.subscriptions = txn.subscriptions.map { if (it.id == id) it.copy(updatedAt = fetchedAt) else it }
+        txn.subscriptions = txn.subscriptions.map { if (it.id == id) it.copy(updatedAt = fetchedAt, usage = usage) else it }
         StoreResult.Saved(merge)
     }
 

@@ -61,7 +61,9 @@ import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.SessionPersistence
 import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
+import com.briqt.moke.data.Subscription
 import com.briqt.moke.data.usesKeyStore
+import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.net.TailnetDevice
 import com.briqt.moke.net.selectTailnetDevice
 import com.briqt.moke.terminal.KnownHosts
@@ -92,6 +94,11 @@ fun HostEditScreen(
     networkState: ListState<NetworkEntry> = ListState.Ready(networks),
     hostStoreState: ListState<Host> = ListState.Ready(allHosts),
     onRetryNetworks: () -> Unit = {},
+    /** 代理测速结果（键为网络 id），备用网络两行显示用。 */
+    latency: Map<String, NodeLatency> = emptyMap(),
+    onTestLatency: (List<NetworkEntry>) -> Unit = {},
+    /** 节点所属订阅（显示到期与流量）。 */
+    subscriptions: List<Subscription> = emptyList(),
 ) {
     val context = LocalContext.current
     // In-memory only: stable IDs survive recomposition, not process recreation or saved-state serialization.
@@ -108,6 +115,8 @@ fun HostEditScreen(
     var useMosh by remember(base.id) { mutableStateOf(base.useMosh) }
     var jumpHostId by remember(base.id) { mutableStateOf(base.jumpHostId) }
     var networkId by remember(base.id) { mutableStateOf(base.networkId) }
+    var backupNetworkId by remember(base.id) { mutableStateOf(base.backupNetworkId) }
+    var preferFaster by remember(base.id) { mutableStateOf(base.preferFasterNetwork) }
     var creatingNetwork by remember(base.id) { mutableStateOf<NetworkKind?>(null) }
     var editingNetwork by remember(base.id) { mutableStateOf<NetworkEntry?>(null) }
     var choosingDevice by remember(base.id) { mutableStateOf(false) }
@@ -188,13 +197,22 @@ fun HostEditScreen(
     fun rawDraft(): List<Any?> {
         val draftKeyId = if (adoptedMigratedKeyId.isNotEmpty() && keyId == adoptedMigratedKeyId) base.keyId else keyId
         return listOf(label, host, port, username, authType, password, draftKeyId, useMosh,
-            jumpHostId, networkId, startupCommand, loginCommand, forwardPorts, group, persistence)
+            jumpHostId, networkId, startupCommand, loginCommand, forwardPorts, group, persistence, backupNetworkId, preferFaster)
+    }
+    // 备用只在主网络是代理时有意义；主网络改成直连 / tailnet、或备用已被删除时，保存时一并清掉。
+    // 网络列表还没读出来时保持原值，不能当成「已删除」。
+    fun savedBackupId(): String = when {
+        networkState !is ListState.Ready -> backupNetworkId
+        selectedNetwork?.kind == NetworkKind.PROXY && backupNetworkId != networkId &&
+            loadedNetworks.any { it.id == backupNetworkId && it.kind == NetworkKind.PROXY } -> backupNetworkId
+        else -> ""
     }
     val baseline = remember(base.id) { rawDraft() }
     fun current(): Host = base.copy(
         label = label.trim(), host = host.trim(), port = requireNotNull(validPort), username = username.trim(),
         authType = authType, password = password, keyId = keyId, privateKeyPem = legacyPem, passphrase = legacyPass,
         useMosh = useMosh, jumpHostId = jumpHostId, networkId = networkId, startupCommand = startupCommand.trim(),
+        backupNetworkId = savedBackupId(), preferFasterNetwork = preferFaster,
         loginCommand = loginCommand.trim(), forwardPorts = PortForwards.parsePorts(forwardPorts).ports.joinToString(", "),
         group = group.trim(), persistence = persistence,
         tmuxSessionName = if (persistence == SessionPersistence.TMUX) base.tmuxSessionName else "",
@@ -288,7 +306,11 @@ fun HostEditScreen(
             Column(modifier = Modifier.editorTarget(targets[5])) {
                 RichDropdown(
                     label = stringResource(R.string.field_network), options = networkOptions, selectedId = networkId,
-                    onSelect = { networkId = it; choosingDevice = false }, enabled = !submitting && jumpHostId.isEmpty() && networkState is ListState.Ready,
+                    onSelect = {
+                        networkId = it
+                        choosingDevice = false
+                        if (it == backupNetworkId) backupNetworkId = ""
+                    }, enabled = !submitting && jumpHostId.isEmpty() && networkState is ListState.Ready,
                     isError = networkError != null, missingTitle = if (networkState is ListState.Ready) stringResource(R.string.network_missing_option) else stringResource(R.string.field_network), supportingText = networkError,
                     footer = { dismiss ->
                         val limit = loadedNetworks.count { it.kind == NetworkKind.TAILSCALE } >= MAX_TAILNET_ENTRIES
@@ -307,6 +329,29 @@ fun HostEditScreen(
                     TextButton(onClick = { choosingDevice = true }, enabled = !submitting && networkState is ListState.Ready, contentPadding = PaddingValues(horizontal = 0.dp)) {
                         Text(stringResource(R.string.tailnet_choose_device))
                     }
+                }
+                // 备用网络、自动走延迟低的、订阅到期：主网络是代理 / 节点且不经跳板机时才有。
+                if (selectedNetwork?.kind == NetworkKind.PROXY && jumpHostId.isEmpty() && networkState is ListState.Ready) {
+                    NetworkBackupSection(
+                        primary = selectedNetwork,
+                        backupId = backupNetworkId,
+                        networks = loadedNetworks,
+                        preferFaster = preferFaster,
+                        latency = latency,
+                        subscriptions = subscriptions,
+                        useMosh = useMosh,
+                        enabled = !submitting,
+                        onBackup = { backupNetworkId = it },
+                        onSwap = {
+                            val backup = backupNetworkId
+                            if (backup.isNotEmpty() && backup != networkId) {
+                                backupNetworkId = networkId
+                                networkId = backup
+                            }
+                        },
+                        onPreferFaster = { preferFaster = it },
+                        onTestLatency = onTestLatency,
+                    )
                 }
             }
             if (jumpHost != null) {

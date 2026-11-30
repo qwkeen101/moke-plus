@@ -124,4 +124,23 @@
     <string name="subscription_url_invalid">请填 http:// 或 https:// 地址。</string>
     <string name="subscriptions_unreadable">读不出已保存的订阅。</string>
     <string name="net_err_invalid_config">「%1$s」的设置无效，请在「网络」页打开它检查各项。</string>
+    <!-- 备用网络与订阅到期 -->
+    <string name="host_backup_network">备用网络</string>
+    <string name="host_backup_none">不用备用</string>
+    <string name="host_backup_none_desc">只走上面的网络</string>
+    <string name="host_backup_missing">备用已删除</string>
+    <string name="host_backup_hint">上面的网络不通时，自动改走备用。</string>
+    <string name="host_backup_swap">交换主用和备用</string>
+    <string name="host_prefer_faster">自动走延迟低的</string>
+    <string name="host_prefer_faster_hint">备用明显更快时，新连、重连先走备用</string>
+    <string name="host_prefer_faster_nodes_only">只有 VLESS、Hysteria2、Trojan 节点能测延迟；其他代理只在不通时切换。</string>
+    <string name="host_backup_no_udp">备用「%1$s」不能承载 mosh 的 UDP，mosh 不会切到它。</string>
+    <string name="net_failover_to">%1$s 不通，改走备用 %2$s</string>
+    <string name="net_prefer_backup">备用 %1$s 延迟更低，先走它</string>
+    <string name="subscription_usage_title">订阅到期</string>
+    <string name="subscription_expires_on">%1$s 到期</string>
+    <string name="subscription_expired_on">已于 %1$s 到期</string>
+    <string name="subscription_no_expiry">长期有效</string>
+    <string name="subscription_traffic_left">剩余 %1$s</string>
+    <string name="subscription_traffic_used">已用 %1$s</string>
 </resources>

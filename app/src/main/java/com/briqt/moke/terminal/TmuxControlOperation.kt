@@ -17,7 +17,9 @@ internal fun execTmuxOwned(
     network: NetworkEntry?,
     command: String,
     dialHost: String? = null,
-): String? = connector.connect(host, jumpHost, network, dialHost = dialHost).use { connected ->
+    /** 见 SshConnector.connect：false = 只走 [network]。 */
+    failover: Boolean = true,
+): String? = connector.connect(host, jumpHost, network, dialHost = dialHost, failover = failover).use { connected ->
     execTmuxChannel(connected.client, command)
 }
 

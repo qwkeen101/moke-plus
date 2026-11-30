@@ -4,8 +4,24 @@ import com.briqt.moke.R
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.net.sortKey
+import java.util.Locale
 
 internal data class HostKeyTargetLabel(val address: String, val networkName: String?)
+
+/** 订阅流量：1024 进位，100 以下保留一位小数（「120 GB」「3.5 GB」「512 B」）。 */
+internal fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "${bytes.coerceAtLeast(0L)} B"
+    val units = listOf("KB", "MB", "GB", "TB", "PB", "EB")
+    var value = bytes / 1024.0
+    var unit = 0
+    while (value >= 1024 && unit < units.lastIndex) {
+        value /= 1024
+        unit++
+    }
+    val number = if (value >= 100 || value == Math.floor(value)) String.format(Locale.ROOT, "%.0f", value)
+        else String.format(Locale.ROOT, "%.1f", value).removeSuffix(".0")
+    return number + " " + units[unit]
+}
 
 /** Namespaced trust keys stay internal; users compare the real target and selected network name. */
 internal fun hostKeyTargetLabel(target: String, networks: List<NetworkEntry>): HostKeyTargetLabel {
