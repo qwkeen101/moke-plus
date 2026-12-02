@@ -1,21 +1,41 @@
 package com.briqt.moke.terminal.sftp
 
 import android.content.Context
+import com.briqt.moke.R
 import com.briqt.moke.data.Host
 import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.localized
 import com.briqt.moke.terminal.SshConnector
 import com.briqt.moke.terminal.TailscaleSshAuth
 import com.briqt.moke.terminal.TailscaleSshAuthException
+import com.briqt.moke.terminal.TmuxOwnerProof
+import com.briqt.moke.terminal.TmuxRemote
+import com.briqt.moke.terminal.TmuxScripts
+import com.briqt.moke.terminal.execTmuxChannel
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
+import net.schmizz.sshj.sftp.RenameFlags
+import net.schmizz.sshj.sftp.Response.StatusCode
 import net.schmizz.sshj.sftp.SFTPClient
+import net.schmizz.sshj.sftp.SFTPException
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.EnumSet
+import java.util.UUID
 
 /** An explicit approval failure needs a user retry, not a second hidden authentication. */
 internal fun shouldRetrySftpBrowse(failure: Throwable): Boolean = failure !is TailscaleSshAuthException
+
+/** True when an SFTP status error came from a live server response rather than a broken transport. */
+internal fun isLiveServerSftpStatus(t: Throwable): Boolean =
+    t is SFTPException &&
+        t.statusCode != StatusCode.NO_CONNECTION &&
+        !t.statusCode.name.startsWith("CONNEC")
 
 /** 远端目录里的一项。[mtime] 是 epoch 秒（SFTP 协议口径）。 */
 data class RemoteEntry(
@@ -98,6 +118,23 @@ class SftpSession(
         }
     }
 
+    /** Ensures the underlying SSH + SFTP session is connected once without retrying failed handshakes. */
+    fun ensureConnected() {
+        client()
+    }
+
+    /** Probes the witnessed non-tmux shell working directory over the already-open SSH connection. */
+    internal fun probeWitnessedShellCwd(
+        scripts: TmuxScripts,
+        nonce: String,
+        expectedOwner: TmuxOwnerProof?,
+    ): String? {
+        client()
+        val ssh = conn?.client ?: return null
+        val output = runCatching { execTmuxChannel(ssh, TmuxRemote.shellCwd(scripts, nonce)) }.getOrNull() ?: return null
+        return TmuxRemote.parseShellCwd(output, nonce, expectedOwner)
+    }
+
     /**
      * 浏览类操作的执行包装：连接已死时**重连一次再试**。
      *
@@ -108,12 +145,16 @@ class SftpSession(
     private fun <T> withReconnect(block: (SFTPClient) -> T): T = try {
         block(client())
     } catch (t: Throwable) {
-        if (closed || !shouldRetrySftpBrowse(t)) throw t
+        if (closed || !shouldRetrySftpBrowse(t) || isLiveServerSftpStatus(t)) throw t
+        resetConnection()
+        block(client())
+    }
+
+    private fun resetConnection() {
         runCatching { sftp?.close() }
         runCatching { conn?.close() }
         sftp = null
         conn = null
-        block(client())
     }
 
     /** 远端家目录的绝对路径（`.` 的规范化结果）。 */
@@ -122,7 +163,9 @@ class SftpSession(
     /** 把可能含 `~`、`..`、相对段的路径变成绝对路径。 */
     fun canonicalize(path: String): String = withReconnect { it.canonicalize(path) }
 
-    fun list(path: String): List<RemoteEntry> = withReconnect { it.ls(path) }.map { r ->
+    fun list(path: String): List<RemoteEntry> = withReconnect { it.ls(path) }
+        .filter { r -> isSafeWireEntryName(r.name) }
+        .map { r ->
         val a = r.attributes
         val type = a.mode.type
         RemoteEntry(
@@ -146,6 +189,364 @@ class SftpSession(
     }
 
     fun mkdir(path: String) = withReconnect { it.mkdir(path) }
+
+    /** Creates an empty 0-byte file exclusively (`WRITE | CREAT | EXCL`), failing if any entry/symlink exists. */
+    fun createEmptyFile(dirPath: String, rawName: String): RemoteFileSnapshot {
+        val cleaned = rawName.trim()
+        require(isValidEntryName(rawName) && validUploadName(cleaned)) { "Invalid entry name" }
+        val active = try {
+            val s = client()
+            s.lstat(dirPath)
+            s
+        } catch (t: Throwable) {
+            if (closed || !shouldRetrySftpBrowse(t) || isLiveServerSftpStatus(t)) throw t
+            resetConnection()
+            val s = client()
+            s.lstat(dirPath)
+            s
+        }
+        val existsMsg = appContext.localized(R.string.files_create_exists)
+        return performCreateEmptyFile(createFileOps(active), dirPath, cleaned, existsMsg)
+    }
+
+    /** Renames an entry without `OVERWRITE` so an existing target fails instead of silently replacing it. */
+    fun renameEntry(parentDir: String, currentName: String, newName: String): String =
+        withReconnect { s -> performRename(mutationOps(s), parentDir, currentName, newName) }
+
+    /** Deletes a file, symlink (never following symlinks), or directory tree post-order. */
+    fun deleteEntry(path: String, isDir: Boolean, isLink: Boolean) {
+        val active = try {
+            val s = client()
+            // Probe connection liveness once before non-idempotent recursive delete.
+            s.lstat(path)
+            s
+        } catch (t: Throwable) {
+            if (closed || !shouldRetrySftpBrowse(t) || isLiveServerSftpStatus(t)) throw t
+            resetConnection()
+            client()
+        }
+        performDelete(mutationOps(active), path, isDir = isDir, isLink = isLink)
+    }
+
+    fun inspectSnapshot(path: String): RemoteFileSnapshot = withReconnect { s ->
+        readSnapshotFromClient(s, path)
+    }
+
+    /**
+     * Inspects and loads a file for the built-in viewer under the soft/hard preview limits.
+     * [confirmed] lets a file between the soft and hard limit load; [onProgress] receives
+     * `(loadedBytes, totalBytes)` from the IO thread and must be cheap.
+     */
+    fun inspectAndRead(
+        path: String,
+        cacheDir: File,
+        cancelled: () -> Boolean = { false },
+        confirmed: Boolean = false,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): RemoteFileContent {
+        val snapshot = inspectSnapshot(path)
+        if (snapshot.isDir) throw IOException("Target is a directory")
+        val format = classifyViewerFormat(snapshot.name)
+        val limits = previewLimitsFor(format)
+        val total = snapshot.size
+        if (!format.isTextual) {
+            when (previewGate(format, snapshot.size, confirmed)) {
+                PreviewGate.TOO_LARGE -> return RemoteFileContent.OversizedMedia(snapshot, format, limits.hardBytes)
+                PreviewGate.CONFIRM -> return RemoteFileContent.ConfirmLargePreview(snapshot, format, limits.softBytes)
+                PreviewGate.DIRECT -> Unit
+            }
+            val sub = if (format == ViewerFormat.PDF) "pdf_viewer" else "viewer_cache"
+            val dir = File(cacheDir, sub).apply { mkdirs() }
+            val ext = when (format) {
+                ViewerFormat.PDF -> "pdf"
+                ViewerFormat.SVG -> "svg"
+                else -> "img"
+            }
+            val dest = File(dir, "${UUID.randomUUID()}.$ext")
+            val written = streamToFile(path, dest, limits.hardBytes, cancelled) { onProgress(it, total) }
+                ?: return RemoteFileContent.OversizedMedia(snapshot, format, limits.hardBytes)
+            val sized = snapshot.copy(size = written)
+            return when (format) {
+                ViewerFormat.PDF -> RemoteFileContent.PdfDocument(sized, dest)
+                ViewerFormat.SVG -> RemoteFileContent.SvgImage(sized, dest)
+                else -> RemoteFileContent.BitmapImage(sized, dest)
+            }
+        }
+
+        // Textual formats: probe for binary content first, then gate, then load in memory or on disk.
+        val inMemory: RemoteFileContent? = withReconnect { s ->
+            s.open(path, EnumSet.of(OpenMode.READ)).use { remoteFile ->
+                val probeBuf = ByteArray(RemoteFileLimits.PROBE_BYTES)
+                var probeRead = 0
+                while (probeRead < probeBuf.size) {
+                    if (cancelled()) throw IOException("Cancelled")
+                    val n = remoteFile.read(probeRead.toLong(), probeBuf, probeRead, probeBuf.size - probeRead)
+                    if (n <= 0) break
+                    probeRead += n
+                }
+                val probe = if (probeRead == probeBuf.size) probeBuf else probeBuf.copyOf(probeRead)
+                if (TextCodec.isBinaryProbe(probe)) {
+                    return@withReconnect RemoteFileContent.Binary(snapshot)
+                }
+                when (previewGate(format, snapshot.size, confirmed)) {
+                    PreviewGate.TOO_LARGE -> return@withReconnect RemoteFileContent.OversizedText(snapshot, limits.hardBytes)
+                    PreviewGate.CONFIRM -> return@withReconnect RemoteFileContent.ConfirmLargePreview(snapshot, format, limits.softBytes)
+                    PreviewGate.DIRECT -> Unit
+                }
+                if (snapshot.size > RemoteFileLimits.EDITABLE_TEXT_BYTES) return@withReconnect null
+                val cap = RemoteFileLimits.EDITABLE_TEXT_BYTES.toInt()
+                val out = ByteArrayOutputStream(snapshot.size.toInt().coerceIn(probe.size, cap))
+                out.write(probe)
+                val buf = ByteArray(BUFFER)
+                var pos = probe.size.toLong()
+                onProgress(pos, total)
+                while (true) {
+                    if (cancelled()) throw IOException("Cancelled")
+                    val n = remoteFile.read(pos, buf, 0, buf.size)
+                    if (n <= 0) break
+                    pos += n
+                    // Grew past the editable size while reading: switch to the disk-backed read-only path.
+                    if (pos > RemoteFileLimits.EDITABLE_TEXT_BYTES) return@withReconnect null
+                    out.write(buf, 0, n)
+                    onProgress(pos, total)
+                }
+                val fullBytes = out.toByteArray()
+                val decoded = TextCodec.decodeText(fullBytes)
+                RemoteFileContent.Text(snapshot.copy(size = fullBytes.size.toLong()), format, decoded)
+            }
+        }
+        if (inMemory != null) return inMemory
+
+        val dir = File(cacheDir, "viewer_cache").apply { mkdirs() }
+        val dest = File(dir, "${UUID.randomUUID()}.txt")
+        val written = streamToFile(path, dest, limits.hardBytes, cancelled) { onProgress(it, total) }
+            ?: return RemoteFileContent.OversizedText(snapshot, limits.hardBytes)
+        return try {
+            if (cancelled()) throw IOException("Cancelled")
+            val charset = TextCodec.detectFileEncoding(dest, cancelled)
+            if (cancelled()) throw IOException("Cancelled")
+            val lineEnding = TextCodec.sampleLineEnding(dest, charset)
+            RemoteFileContent.LargeText(snapshot.copy(size = written), format, dest, charset, lineEnding)
+        } catch (t: Throwable) {
+            dest.delete()
+            throw t
+        }
+    }
+
+    fun readTail(
+        path: String,
+        cancelled: () -> Boolean = { false },
+    ): RemoteFileContent.TailText = withReconnect { s ->
+        val snapshot = readSnapshotFromClient(s, path)
+        if (snapshot.isDir) throw IOException("Target is a directory")
+        val offset = (snapshot.size - RemoteFileLimits.TAIL_READ_BYTES).coerceAtLeast(0L)
+        val out = ByteArrayOutputStream(RemoteFileLimits.TAIL_READ_BYTES.coerceAtMost(snapshot.size.toInt().coerceAtLeast(0)))
+        s.open(path, EnumSet.of(OpenMode.READ)).use { remoteFile ->
+            val buf = ByteArray(BUFFER)
+            var pos = offset
+            var remaining = RemoteFileLimits.TAIL_READ_BYTES
+            while (remaining > 0) {
+                if (cancelled()) throw IOException("Cancelled")
+                val toRead = minOf(buf.size, remaining)
+                val n = remoteFile.read(pos, buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                pos += n
+                remaining -= n
+            }
+        }
+        val raw = out.toByteArray()
+        val text = TextCodec.sliceTailText(raw, startedAfterZeroOffset = offset > 0L)
+        RemoteFileContent.TailText(snapshot, text, offset)
+    }
+
+    fun saveTextFile(
+        snapshot: RemoteFileSnapshot,
+        content: String,
+        decodedMeta: DecodedText,
+        forceOverwrite: Boolean,
+    ): SaveOutcome {
+        val bytes = TextCodec.encodeText(
+            text = content,
+            charset = decodedMeta.charset,
+            hasBom = decodedMeta.hasBom,
+            lineEnding = decodedMeta.lineEnding,
+        )
+        val active = try {
+            val s = client()
+            s.statExistence(snapshot.path)
+            s
+        } catch (t: Throwable) {
+            if (closed || !shouldRetrySftpBrowse(t) || isLiveServerSftpStatus(t)) throw t
+            resetConnection()
+            client()
+        }
+        return saveRemoteFile(saveOps(active), snapshot, bytes, forceOverwrite)
+    }
+
+    /** Downloads a remote file to a private local file (used for read-only external app viewing). */
+    fun downloadToFile(
+        remotePath: String,
+        destFile: File,
+        cancelled: () -> Boolean = { false },
+    ) {
+        destFile.parentFile?.mkdirs()
+        try {
+            FileOutputStream(destFile).use { out ->
+                download(remotePath, out, offset = 0L, onProgress = {}, cancelled = cancelled)
+            }
+            if (cancelled()) {
+                destFile.delete()
+                throw IOException("Cancelled")
+            }
+        } catch (t: Throwable) {
+            destFile.delete()
+            throw t
+        }
+    }
+
+    /** Returns bytes written, or null if the remote file exceeded [maxBytes] during streaming. */
+    private fun streamToFile(
+        remotePath: String,
+        destFile: File,
+        maxBytes: Long,
+        cancelled: () -> Boolean,
+        onProgress: (Long) -> Unit = {},
+    ): Long? {
+        try {
+            return withReconnect { s ->
+                s.open(remotePath, EnumSet.of(OpenMode.READ)).use { remoteFile ->
+                    FileOutputStream(destFile).use { out ->
+                        val buf = ByteArray(BUFFER)
+                        var pos = 0L
+                        onProgress(0L)
+                        while (true) {
+                            if (cancelled()) throw IOException("Cancelled")
+                            val n = remoteFile.read(pos, buf, 0, buf.size)
+                            if (n <= 0) break
+                            pos += n
+                            if (pos > maxBytes) return@withReconnect null
+                            out.write(buf, 0, n)
+                            onProgress(pos)
+                        }
+                        out.flush()
+                        pos
+                    }
+                }
+            }.also { result ->
+                if (result == null) destFile.delete()
+            }
+        } catch (t: Throwable) {
+            destFile.delete()
+            throw t
+        }
+    }
+
+    private fun readSnapshotFromClient(s: SFTPClient, path: String): RemoteFileSnapshot {
+        val linkAttrs = s.lstat(path)
+        val isSymlink = linkAttrs.mode.type == FileMode.Type.SYMLINK
+        val targetAttrs = if (isSymlink) s.stat(path) else linkAttrs
+        return RemoteFileSnapshot(
+            path = path,
+            name = RemotePath.name(path),
+            size = targetAttrs.size,
+            mtime = targetAttrs.mtime,
+            isDir = targetAttrs.mode.type == FileMode.Type.DIRECTORY,
+            isSymlink = isSymlink,
+            permissionsMask = targetAttrs.mode.permissionsMask,
+            permissions = permissionsOf(targetAttrs.mode, isLinkOverride = isSymlink),
+        )
+    }
+
+    private fun createFileOps(s: SFTPClient): SftpCreateFileOps = object : SftpCreateFileOps {
+        override fun lstatExists(path: String): Boolean = try {
+            s.lstat(path)
+            true
+        } catch (e: SFTPException) {
+            if (e.statusCode == StatusCode.NO_SUCH_FILE) false else throw e
+        }
+
+        override fun createExclusiveEmpty(path: String, modes: EnumSet<OpenMode>) {
+            s.open(path, modes).close()
+        }
+
+        override fun statSnapshot(path: String): RemoteFileSnapshot =
+            readSnapshotFromClient(s, path)
+    }
+
+    private fun mutationOps(s: SFTPClient): SftpMutationOps = object : SftpMutationOps {
+        override fun renameNoOverwrite(oldPath: String, newPath: String) {
+            s.rename(oldPath, newPath)
+        }
+        override fun rm(path: String) {
+            s.rm(path)
+        }
+        override fun rmdir(path: String) {
+            s.rmdir(path)
+        }
+        override fun listRaw(dir: String): List<RawDirEntry> =
+            s.ls(dir).map { r -> RawDirEntry(r.name, r.attributes.mode.type) }
+    }
+
+    private fun saveOps(s: SFTPClient): SftpSaveOps = object : SftpSaveOps {
+        override fun statExistence(path: String): RemoteStat? =
+            readSftpStat(path) { target -> s.statExistence(target) }
+
+        override fun isSymlinkNow(path: String): Boolean =
+            runCatching { s.lstat(path).mode.type == FileMode.Type.SYMLINK }.getOrDefault(false)
+
+        override fun statSnapshot(path: String): RemoteFileSnapshot =
+            readSnapshotFromClient(s, path)
+
+        override fun writeExclusiveNew(path: String, bytes: ByteArray) {
+            val remoteFile = try {
+                s.open(path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL))
+            } catch (e: Exception) {
+                throw TempOpenFailedException(e)
+            }
+            remoteFile.use { rf ->
+                var pos = 0
+                while (pos < bytes.size) {
+                    val len = minOf(BUFFER, bytes.size - pos)
+                    rf.write(pos.toLong(), bytes, pos, len)
+                    pos += len
+                }
+            }
+        }
+
+        override fun chmod(path: String, permissionsMask: Int) {
+            s.chmod(path, permissionsMask)
+        }
+
+        override fun renameOverwrite(tmpPath: String, targetPath: String) {
+            s.rename(tmpPath, targetPath, EnumSet.of(RenameFlags.OVERWRITE))
+        }
+
+        override fun writeInPlaceTruncate(path: String, bytes: ByteArray) {
+            writeAll(s, path, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.TRUNC), bytes)
+        }
+
+        override fun rm(path: String) {
+            s.rm(path)
+        }
+    }
+
+    private fun writeAll(s: SFTPClient, path: String, modes: EnumSet<OpenMode>, bytes: ByteArray) {
+        s.open(path, modes).use { remoteFile ->
+            if (bytes.isEmpty()) {
+                if (OpenMode.TRUNC in modes) {
+                    runCatching { remoteFile.setLength(0L) }
+                }
+                return
+            }
+            var pos = 0
+            while (pos < bytes.size) {
+                val len = minOf(BUFFER, bytes.size - pos)
+                remoteFile.write(pos.toLong(), bytes, pos, len)
+                pos += len
+            }
+        }
+    }
 
     /**
      * 下载 [remote] 到 [sink]，从 [offset] 字节处开始（续传）。
@@ -233,10 +634,16 @@ class SftpSession(
         conn = null
     }
 
-    private fun permissionsOf(mode: FileMode): String = runCatching {
+    private fun permissionsOf(mode: FileMode, isLinkOverride: Boolean = false): String = runCatching {
         val m = mode.permissionsMask
         buildString {
-            append(if (mode.type == FileMode.Type.DIRECTORY) 'd' else if (mode.type == FileMode.Type.SYMLINK) 'l' else '-')
+            append(
+                when {
+                    isLinkOverride || mode.type == FileMode.Type.SYMLINK -> 'l'
+                    mode.type == FileMode.Type.DIRECTORY -> 'd'
+                    else -> '-'
+                }
+            )
             val bits = "rwxrwxrwx"
             for (i in 0 until 9) {
                 append(if (m and (1 shl (8 - i)) != 0) bits[i] else '-')

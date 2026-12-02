@@ -36,6 +36,7 @@ import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.ui.theme.MokeMono
 import com.briqt.moke.ui.theme.extra
+import com.briqt.moke.ui.theme.mokeSwitchColors
 import java.text.DateFormat
 import java.util.Date
 
@@ -153,7 +154,7 @@ internal fun FormSwitch(label: String, checked: Boolean, onChange: (Boolean) -> 
                 color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
             if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled, colors = mokeSwitchColors())
     }
 }
 

@@ -14,8 +14,8 @@ android {
         applicationId = "com.briqt.moke.plus"
         minSdk = 30
         targetSdk = 35
-        versionCode = 80
-        versionName = "0.2.8"
+        versionCode = 81
+        versionName = "0.2.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         // mosh native 仅打包 arm64-v8a（scripts/build-mosh-native.sh）。
@@ -129,8 +129,8 @@ dependencies {
 
 tasks.matching { it.name == "preBuild" }.configureEach {
     doFirst {
-        // Verification only: never download fonts/tools or rebuild the Go artifact here.
-        for (script in listOf("scripts/verify-netbridge.sh", "scripts/verify-bundled-fonts.sh")) {
+        // Verification only: never download fonts/tools or rebuild the Go/webviewer artifacts here.
+        for (script in listOf("scripts/verify-netbridge.sh", "scripts/verify-bundled-fonts.sh", "scripts/verify-webviewer.sh")) {
             val process = try {
                 ProcessBuilder("bash", rootProject.file(script).absolutePath, "check")
                     .directory(rootProject.projectDir)

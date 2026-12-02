@@ -1,6 +1,7 @@
 package com.briqt.moke.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.core.net.toUri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import com.briqt.moke.terminal.TerminalAlerts
@@ -86,10 +87,11 @@ sealed interface Screen {
     data class KeyEdit(val entry: KeyEntry?, val createMode: KeyCreateMode = KeyCreateMode.GENERATE, val back: Screen = Keys) : Screen
 
     /**
-     * 远端文件页。[sessionId] 非空表示从终端 ⋮ 进来的——只有那种情况才拿得到"终端当前目录"，
-     * 也只有那种情况才谈得上把路径发回终端。
+     * 远端文件页。[sessionId] 非空表示关联到指定终端会话（可把路径发回该终端），
+     * [back] 记录离开文件页时的显式返回落点。
      */
-    data class Files(val hostId: String, val sessionId: String?) : Screen
+    data class Files(val hostId: String, val sessionId: String?, val back: Screen = Home) : Screen
+    data class FileViewer(val hostId: String, val sessionId: String?, val back: Screen = Home) : Screen
 }
 
 @Composable
@@ -162,6 +164,18 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     val updateNetworkId by vm.updateNetworkId.collectAsState()
     val updateDownload by vm.updateDownload.collectAsState()
     val openSessionsRequest by vm.openSessionsRequest.collectAsState()
+    val filesStateTop by vm.filesState.collectAsState()
+    val fileViewerState by vm.fileViewerState.collectAsState()
+    val allTransferTasks by vm.transfers.tasks.collectAsState()
+    val activeFilesHostId = when (val cur = screen) {
+        is Screen.Files -> cur.hostId
+        is Screen.FileViewer -> cur.hostId
+        else -> filesStateTop.host?.id
+    }
+    val transferBarVisit = rememberTransferBarVisitState(activeFilesHostId, allTransferTasks)
+    val filesListState = remember(filesStateTop.host?.id, filesStateTop.path) {
+        androidx.compose.foundation.lazy.LazyListState()
+    }
     val networks by vm.networks.collectAsState()
     val networkLive by vm.networkLive.collectAsState()
     val loginFlows by vm.loginFlows.collectAsState()
@@ -312,11 +326,13 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     }
 
     // 点后台保活通知：只有一个会话就直接进它，多个就进会话列表；停在文件页的先断开 SFTP。
-    LaunchedEffect(openSessionsRequest, screen) {
+    LaunchedEffect(openSessionsRequest, screen, fileViewerState.dirty, fileViewerState.saving) {
         val req = openSessionsRequest ?: return@LaunchedEffect
         // Queue notification navigation until editing finishes instead of discarding a draft.
-        if (screen is Screen.Edit || screen is Screen.NetworkEdit || screen is Screen.SubscriptionEdit || screen is Screen.KeyEdit || screen is Screen.SyncSetup) return@LaunchedEffect
-        if (screen is Screen.Files) vm.closeFiles()
+        if (screen is Screen.Edit || screen is Screen.NetworkEdit || screen is Screen.SubscriptionEdit || screen is Screen.KeyEdit || screen is Screen.SyncSetup ||
+            (screen is Screen.FileViewer && (fileViewerState.dirty || fileViewerState.saving))
+        ) return@LaunchedEffect
+        if (screen is Screen.Files || screen is Screen.FileViewer) vm.closeFiles()
         val list = vm.sessions.sessions.value
         val target = com.briqt.moke.terminal.BackgroundKeepalive.resolveOpenSessionTarget(
             requestedSessionId = req.sessionId,
@@ -334,11 +350,15 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
 
     // 系统返回键：二级页回其父；Home 非「连接」分区回「连接」；Home「连接」分区不拦截（退出 app）。
     val backEnabled = screen !is Screen.Edit && screen !is Screen.NetworkEdit && screen !is Screen.SubscriptionEdit && screen !is Screen.KeyEdit && screen !is Screen.SyncSetup &&
-        (screen !is Screen.Home || homeTab != HomeTab.Connections)
-    // 打开文件页：断开旧的（若有）并按新主机建连；从终端进时带上会话以取当前目录。
-    val openFiles: (Host, String?) -> Unit = { host, sessionId ->
-        vm.openFiles(host, sessionId?.let { vm.sessions.get(it) })
-        screen = Screen.Files(host.id, sessionId)
+        screen !is Screen.FileViewer && (screen !is Screen.Home || homeTab != HomeTab.Connections)
+    // 打开文件页：断开旧的（若有）并按新主机建连；显式记录返回落点与可选回写会话。
+    val openSessionFiles: (Host, com.briqt.moke.terminal.TermSession?, String?, Screen) -> Unit = { host, cwdFrom, sendSessionId, back ->
+        vm.openFiles(host, cwdFrom)
+        screen = Screen.Files(host.id, sendSessionId, back)
+    }
+    val openHostFiles: (Host) -> Unit = { host ->
+        vm.openHostFiles(host)
+        screen = Screen.Files(host.id, null, Screen.Home)
     }
     BackHandler(enabled = backEnabled) {
         when (screen) {
@@ -351,12 +371,13 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             is Screen.Keys -> { screen = Screen.Home; homeTab = HomeTab.Settings }
             is Screen.Sync -> { screen = Screen.Home; homeTab = HomeTab.Settings }
             is Screen.SyncBackup -> screen = Screen.Sync
-            is Screen.NetworkEdit, is Screen.SubscriptionEdit, is Screen.Edit, is Screen.KeyEdit, is Screen.SyncSetup -> Unit // Their editor shell owns every leave request.
+            is Screen.NetworkEdit, is Screen.SubscriptionEdit, is Screen.Edit, is Screen.KeyEdit, is Screen.SyncSetup, is Screen.FileViewer -> Unit // Their editor/viewer shell owns every leave request.
             is Screen.Terminal -> screen = Screen.Home
-            // 从终端进来的回终端，从连接列表进来的回列表；离开即断开那条 SFTP 连接。
+            // 按进入时的显式路由返回原页面；离开即断开那条 SFTP 连接。
             is Screen.Files -> {
+                val target = (screen as Screen.Files).back
                 vm.closeFiles()
-                returnTo((screen as Screen.Files).sessionId?.let { Screen.Terminal(it) } ?: Screen.Home)
+                returnTo(target)
             }
             is Screen.Home -> homeTab = HomeTab.Connections
         }
@@ -383,12 +404,16 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onToggleSessionGroupCollapse = { vm.toggleSessionGroupCollapsed(it) },
             onAddHost = { screen = Screen.Edit(null) },
             onEditHost = { screen = Screen.Edit(it) },
-            onOpenHostFiles = { openFiles(it, null) },
+            onOpenHostFiles = openHostFiles,
             onDuplicateHost = { vm.duplicate(it) },
             onDeleteHost = { vm.delete(it) },
             onConnectHost = { host -> launchSessionRequest("host:${host.id}", s) { vm.openSession(host) } },
             onReorderHosts = { vm.reorderHosts(it) },
             onOpenSession = { id -> screen = Screen.Terminal(id) },
+            onOpenSessionFiles = { ts ->
+                val live = ts.takeIf { it.alive.value }
+                openSessionFiles(ts.host, live, live?.id, Screen.Home)
+            },
             onCloseSession = { id -> vm.closeSession(id) },
             onCloseEndedSessions = { vm.closeEndedSessions() },
             onDuplicateSession = { id -> launchSessionRequest("duplicate:$id", s) { vm.duplicateSession(id) } },
@@ -637,7 +662,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         onTmuxRefresh = { vm.refreshTmux(ts) },
                         onTmuxNew = { name -> requestSession("session:${ts.id}", s) { vm.tmuxNew(ts, name) } },
                         onEndTmux = { vm.tmuxEndCurrent(ts, it) },
-                        onOpenFiles = { openFiles(ts.host, ts.id) },
+                        onOpenFiles = { openSessionFiles(ts.host, ts, ts.id, Screen.Terminal(ts.id)) },
                     )
                     // One visit-scoped owner for automatic choice and explicit management. A query
                     // only updates tmuxState; it can never open another sheet or restore a dismissal.
@@ -800,7 +825,6 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                     }
                 }
             }
-            val tasks by vm.transfers.tasks.collectAsState()
             val sort by vm.filesSort.collectAsState()
             val showHidden by vm.filesShowHidden.collectAsState()
             val treeUri by vm.downloadTreeUri.collectAsState()
@@ -821,16 +845,43 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                     vm.setDownloadTree(uri.toString())
                 }
             }
+            val sendSession = s.sessionId?.let { id -> sessions.firstOrNull { it.id == id } }
+            val canSendToSession = if (sendSession != null) {
+                key(sendSession.id) {
+                    val alive by sendSession.alive.collectAsState()
+                    val dataReady by sendSession.dataReady.collectAsState()
+                    val tmuxState by sendSession.tmuxState.collectAsState()
+                    alive && dataReady && !tmuxState.targetChanged
+                }
+            } else {
+                false
+            }
             FilesScreen(
                 state = filesState,
-                tasks = tasks,
+                tasks = allTransferTasks,
                 sort = sort,
                 showHidden = showHidden,
+                listState = filesListState,
+                transferBarVisit = transferBarVisit,
                 onNavigate = { vm.filesNavigate(it) },
                 onUp = { vm.filesUp() },
                 onRefresh = { vm.filesRefresh() },
                 onGoto = { vm.filesGoto(it) },
+                onCreateFile = { name ->
+                    val created = vm.filesCreateFile(name)
+                    if (created && vm.fileViewerState.value.active && screen == s) {
+                        screen = Screen.FileViewer(s.hostId, s.sessionId, s.back)
+                    }
+                    created
+                },
                 onMkdir = { vm.filesMkdir(it) },
+                onRename = { entry, newName -> vm.filesRename(entry, newName) },
+                onDelete = { entry -> vm.filesDelete(entry) },
+                onOpenFile = { entry ->
+                    vm.openFileViewer(entry)
+                    screen = Screen.FileViewer(s.hostId, s.sessionId, s.back)
+                },
+                onOpenExternal = { entry -> vm.downloadFileForExternalApp(entry.path, entry.name) },
                 onSort = { vm.setFilesSort(it) },
                 onShowHidden = { vm.setFilesShowHidden(it) },
                 onUpload = { vm.uploadHere(it) },
@@ -844,13 +895,13 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                     vm.download(entry, saved?.let { android.net.Uri.parse(it) })
                 },
                 onPickDownloadDir = { treePicker.launch(null) },
-                onSendToTerminal = s.sessionId?.takeIf { vm.sessions.get(it) != null }?.let { id ->
+                onSendToTerminal = if (canSendToSession && sendSession != null) {
                     { path: String ->
-                        vm.sendToTerminal(id, path)
+                        vm.sendToTerminal(sendSession.id, path)
                         vm.closeFiles()
-                        returnTo(Screen.Terminal(id))
+                        returnTo(Screen.Terminal(sendSession.id))
                     }
-                },
+                } else null,
                 onClearError = { vm.filesClearError() },
                 onLoginNetwork = { n -> recoverFiles(NetworkRecovery(RecoveryKind.LOGIN_NETWORK, n)) },
                 onRecover = recoverFiles,
@@ -860,7 +911,76 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onClearFinished = { vm.clearFinishedTransfers() },
                 onBack = {
                     vm.closeFiles()
-                    returnTo(s.sessionId?.let { Screen.Terminal(it) } ?: Screen.Home)
+                    returnTo(s.back)
+                },
+            )
+        }
+
+        is Screen.FileViewer -> {
+            val treeUri by vm.downloadTreeUri.collectAsState()
+            val viewerScope = rememberCoroutineScope()
+            var recovering by remember(s) { mutableStateOf(false) }
+            val parentFiles = Screen.Files(s.hostId, s.sessionId, s.back)
+            val recoverFromViewer: (NetworkRecovery) -> Unit = { recovery ->
+                if (!recovering) {
+                    recovering = true
+                    viewerScope.launch {
+                        try {
+                            vm.closeFileViewer()
+                            vm.filesPauseForRecovery()
+                            if (screen != s) return@launch
+                            when (recovery.kind) {
+                                RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK ->
+                                    openNetworkRecovery(recovery, parentFiles)
+                                RecoveryKind.EDIT_HOST ->
+                                    filesStateTop.host?.let { editHost(resolveRecoveryHost(it, recovery), parentFiles) }
+                                RecoveryKind.RETRY -> {
+                                    vm.retryNetworkReads()
+                                    screen = parentFiles
+                                }
+                            }
+                        } finally {
+                            recovering = false
+                        }
+                    }
+                }
+            }
+            FileViewerScreen(
+                state = fileViewerState,
+                primaryFontId = vm.fonts.effectivePrimaryId(primaryFontId),
+                fallbackFontId = vm.fonts.effectiveFallbackId(fallbackFontId),
+                schemeId = effectiveSchemeId,
+                openFontStream = vm.fonts::openFontStream,
+                onRetry = { vm.retryFileViewer() },
+                onRefresh = { vm.refreshFileViewer() },
+                onContinuePreview = { vm.continueFileViewerPreview() },
+                onCancelLargePreview = { vm.cancelFileViewerLargePreview() },
+                onLoadTail = { vm.loadFileViewerTail() },
+                onSetDocMode = { vm.setFileViewerDocMode(it) },
+                onToggleWrap = { vm.toggleFileViewerWrap() },
+                onEditorState = { dirty, undo, redo -> vm.updateFileViewerEditorState(dirty, undo, redo) },
+                onSave = { content -> vm.saveFileViewerText(content) },
+                onConfirmConflictOverwrite = { vm.confirmFileViewerConflictOverwrite() },
+                onDismissConflict = { vm.dismissFileViewerConflict() },
+                onClearSaveError = { vm.clearFileViewerSaveError() },
+                onDownload = { snap ->
+                    val saved = treeUri.takeIf { it.isNotBlank() }
+                    val entry = com.briqt.moke.terminal.sftp.RemoteEntry(
+                        name = snap.name,
+                        path = snap.path,
+                        isDir = false,
+                        isLink = snap.isSymlink,
+                        size = snap.size,
+                        mtime = snap.mtime,
+                        permissions = snap.permissions,
+                    )
+                    vm.download(entry, saved?.toUri())
+                },
+                onDownloadExternal = { remotePath, fileName -> vm.downloadFileForExternalApp(remotePath, fileName) },
+                onRecover = recoverFromViewer,
+                onBack = {
+                    vm.closeFileViewer()
+                    screen = parentFiles
                 },
             )
         }

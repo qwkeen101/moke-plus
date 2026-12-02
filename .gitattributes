@@ -1,0 +1,4 @@
+webviewer/** text eol=lf
+app/src/main/assets/viewer/** text eol=lf
+scripts/build-webviewer.sh text eol=lf
+scripts/verify-webviewer.sh text eol=lf

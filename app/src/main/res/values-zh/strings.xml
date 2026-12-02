@@ -24,7 +24,6 @@
     <string name="add_host">添加主机</string>
     <string name="empty_hosts_title">还没有主机</string>
     <string name="empty_hosts_hint">点右下角的 + 添加第一台主机</string>
-    <string name="sort_label">排序</string>
     <string name="ungrouped">未分组</string>
     <string name="drag_to_reorder">拖动排序</string>
     <string name="group_collapse">折叠分组</string>
@@ -106,6 +105,7 @@
     <string name="sessions_clear_ended">清理已结束 (%1$d)</string>
     <string name="session_ended_short">已结束</string>
     <string name="close_session">关闭会话</string>
+    <string name="sessions_sorted_manually">已切换为手动排序</string>
     <string name="duplicate_session">复制会话</string>
     <string name="session_set_title">修改标题</string>
     <string name="session_title_hint">标题</string>
@@ -118,7 +118,6 @@
     <string name="session_title_fields_hint">留空使用自动值；填写只固定对应字段。</string>
 
     <!-- 排序方式 -->
-    <string name="sort_group">分组</string>
     <string name="sort_name">名称</string>
     <string name="sort_recent">最近</string>
     <string name="sort_created">创建时间</string>
@@ -304,8 +303,15 @@
     <string name="files_folder_description">文件夹：%1$s</string>
     <string name="files_file_description">文件：%1$s</string>
     <string name="files_parent">上级目录</string>
+    <string name="files_new_file">新建文件</string>
+    <string name="files_file_name">文件名</string>
+    <string name="files_file_name_invalid">输入文件名称，不含斜杠或换行，且不能为 . 或 ..。</string>
+    <string name="files_create_exists">同名文件或文件夹已存在</string>
     <string name="files_new_folder">新建文件夹</string>
     <string name="files_folder_name">文件夹名</string>
+    <string name="files_filter_action">筛选</string>
+    <string name="files_filter_hint">筛选当前目录</string>
+    <string name="files_filter_empty">没有匹配的文件</string>
     <string name="files_show_hidden">显示隐藏文件</string>
     <string name="files_sort_name">按名称排序</string>
     <string name="files_sort_time">按时间排序</string>
@@ -668,4 +674,67 @@
     <string name="tmux_rename_title">重命名 tmux 会话</string>
     <string name="form_action_failed">操作失败，输入已保留。请重试。</string>
     <string name="extra_key_slot">第 %1$d 行，第 %2$d 个键：%3$s</string>
+
+    <!-- 文件重命名 / 删除 / 内置预览与编辑 -->
+    <string name="files_action_open">打开</string>
+    <string name="files_open_external">用其他应用打开</string>
+    <string name="files_open_external_failed">没有可以打开此文件的应用</string>
+    <string name="files_rename_title">重命名</string>
+    <string name="files_entry_name">名称</string>
+    <string name="files_entry_name_invalid">请输入有效名称，不含斜杠或换行，且不能为 . 或 ..。</string>
+    <string name="files_delete_file_title">删除文件？</string>
+    <string name="files_delete_file_confirm">删除「%1$s」？此操作无法恢复。</string>
+    <string name="files_delete_symlink_title">删除符号链接？</string>
+    <string name="files_delete_symlink_confirm">删除符号链接「%1$s」？原目标不会被删除，此操作无法恢复。</string>
+    <string name="files_delete_folder_title">删除文件夹？</string>
+    <string name="files_delete_folder_confirm">删除「%1$s」及其中的全部内容？此操作无法恢复。</string>
+    <string name="viewer_mode_preview">预览</string>
+    <string name="viewer_mode_source">源码</string>
+    <string name="viewer_mode_edit">编辑</string>
+    <string name="viewer_action_undo">撤销</string>
+    <string name="viewer_action_redo">重做</string>
+    <string name="viewer_action_find">页内查找</string>
+    <string name="viewer_wrap_lines">自动折行</string>
+    <string name="viewer_search_hint">页内查找</string>
+    <string name="viewer_search_prev">上一个</string>
+    <string name="viewer_search_next">下一个</string>
+    <string name="viewer_binary_message">二进制文件无法按文本预览。</string>
+    <string name="viewer_oversized_text_message">文件超过 %1$s，可只读查看末尾 512 KB，或下载完整文件。</string>
+    <string name="viewer_confirm_large_message">文件大小 %1$s，预览需要下载完整文件。</string>
+    <string name="viewer_continue_preview">继续预览</string>
+    <string name="viewer_loading_progress">已加载 %1$s / %2$s（%3$d%%）</string>
+    <string name="viewer_large_readonly_notice">文件较大 · 只读</string>
+    <string name="viewer_large_markdown_notice">文件较大 · 只读，仅显示源码</string>
+    <string name="viewer_render_gone_message">预览已中止，可能是文件过大或页面出错。</string>
+    <string name="viewer_jump_top">跳到开头</string>
+    <string name="viewer_jump_bottom">跳到末尾</string>
+    <string name="viewer_view_tail_512k">查看末尾 512 KB</string>
+    <string name="viewer_tail_banner">仅显示末尾 512 KB（只读）</string>
+    <string name="viewer_oversized_media_message">超过 %1$s 的文件无法直接预览，请下载后查看。</string>
+    <string name="viewer_lossy_readonly_notice">包含无法识别的字符编码 · 只读</string>
+    <string name="viewer_conflict_title">远端文件已变更</string>
+    <string name="viewer_conflict_message">此文件在打开后已被远端修改，是否覆盖远端内容？</string>
+    <string name="viewer_image_decode_failed">无法解析此图片。</string>
+    <string name="viewer_pdf_open_failed">无法打开此 PDF 文档。</string>
+
+    <!-- 终端本地滚屏文本查找 -->
+    <string name="terminal_find">查找</string>
+    <string name="terminal_search_hint">在终端中查找</string>
+    <string name="terminal_search_prev">上一处</string>
+    <string name="terminal_search_next">下一处</string>
+
+    <!-- Telnet -->
+    <string name="telnet_cleartext_hint">Telnet 为明文传输，建议配合内置 Tailscale 或跳板机在内网使用。</string>
+    <string name="telnet_connecting">[moke] 正在连接 %1$s（Telnet）…</string>
+    <string name="telnet_connection_lost">[Telnet 连接中断: %1$s]</string>
+    <string name="field_telnet_charset">字符编码</string>
+    <string name="telnet_charset_utf8">UTF-8</string>
+    <string name="telnet_charset_gb18030">GB18030 / GBK</string>
+    <string name="field_telnet_backspace">退格键</string>
+    <string name="telnet_backspace_del">标准（DEL）</string>
+    <string name="telnet_backspace_del_desc">发送 0x7F · 适合现代系统与设备</string>
+    <string name="telnet_backspace_ctrl_h">Ctrl+H（^H）</string>
+    <string name="telnet_backspace_ctrl_h_desc">发送 0x08 · 适合老旧交换机与串口终端</string>
+    <string name="host_section_target">基本与路由</string>
+    <string name="host_section_auth">身份与会话</string>
 </resources>

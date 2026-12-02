@@ -5,9 +5,13 @@ import android.content.Context
 import android.content.Intent
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -17,6 +21,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -51,11 +57,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.briqt.moke.R
 import com.briqt.moke.data.ListState
@@ -74,6 +82,7 @@ import com.briqt.moke.ui.theme.MokeDimens
 import com.briqt.moke.ui.theme.MokeMono
 import com.briqt.moke.ui.theme.MokeShapes
 import com.briqt.moke.ui.theme.extra
+import com.briqt.moke.ui.theme.mokeFieldBorderColor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
@@ -840,15 +849,66 @@ fun NetworkEditScreen(
     }
 }
 
-/** Wrapping choices keep long translations and large fonts usable on narrow screens. */
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+/**
+ * 2–4 项单选沿用统一分段条 [MokeSegmentedChoices]；超过 4 项（如 7 种代理协议、8 种指纹、5 种传输）
+ * 在窄屏单行会挤压省略，改用同圆角/描边/色阶的自动换行选项，保证标签完整且一键可达。
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LabeledChoices(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit, enabled: Boolean = true) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            options.forEachIndexed { index, text ->
-                androidx.compose.material3.FilterChip(selected = selected == index, onClick = { onSelect(index) }, enabled = enabled, label = { Text(text) })
+        if (options.size <= 4) {
+            MokeSegmentedChoices(
+                options = options,
+                selectedIndex = selected,
+                onSelect = onSelect,
+                enabled = enabled,
+            )
+        } else {
+            val shape = RoundedCornerShape(12.dp)
+            val border = BorderStroke(1.dp, mokeFieldBorderColor())
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                options.forEachIndexed { index, text ->
+                    val isSelected = selected == index
+                    val containerColor = when {
+                        isSelected && enabled -> MaterialTheme.colorScheme.secondaryContainer
+                        isSelected -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                        enabled -> MaterialTheme.colorScheme.surface
+                        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
+                    }
+                    val contentColor = when {
+                        isSelected && enabled -> MaterialTheme.colorScheme.onSecondaryContainer
+                        isSelected -> MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.38f)
+                        enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                    }
+                    Surface(
+                        color = containerColor,
+                        contentColor = contentColor,
+                        shape = shape,
+                        border = border,
+                        modifier = Modifier
+                            .sizeIn(minHeight = 40.dp)
+                            .selectable(selected = isSelected, enabled = enabled, role = Role.RadioButton) { onSelect(index) },
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

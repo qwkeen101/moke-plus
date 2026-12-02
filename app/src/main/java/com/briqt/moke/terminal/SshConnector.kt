@@ -15,6 +15,7 @@ import com.briqt.moke.net.worthFailover
 import net.schmizz.keepalive.KeepAliveProvider
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.connection.channel.direct.DirectConnection
 import net.schmizz.sshj.userauth.keyprovider.PKCS8KeyFile
 import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.PasswordUtils
@@ -243,6 +244,66 @@ class SshConnector(
             runCatching { client.disconnect() }
             runCatching { jump?.disconnect() }
         }
+    }
+
+    /** 经 SSH 跳板机发起一条原始 TCP 隧道（`direct-tcpip`），供跳板后的 Telnet 等流式连接复用。 */
+    class DirectTunnel(val channel: DirectConnection, val jump: SSHClient) : AutoCloseable {
+        private val closed = AtomicBoolean()
+        private val socketsClosed = AtomicBoolean()
+
+        @Synchronized
+        internal fun abortSockets() {
+            if (!socketsClosed.compareAndSet(false, true)) return
+            runCatching { jump.socket?.close() }
+        }
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            abortSockets()
+            runCatching { channel.close() }
+            runCatching { jump.disconnect() }
+        }
+    }
+
+    fun openDirectTunnel(
+        targetHost: String,
+        targetPort: Int,
+        jumpHost: Host,
+        network: NetworkEntry? = null,
+        heartbeat: Boolean = true,
+        authOwner: TailscaleSshAuth.Owner? = null,
+        onJumpCreated: ((SSHClient) -> Unit)? = null,
+    ): DirectTunnel {
+        if (jumpHost.authType == AuthType.TAILSCALE_SSH &&
+            !(jumpHost.port == 22 && jumpHost.jumpHostId.isBlank() &&
+                network?.kind == NetworkKind.TAILSCALE && jumpHost.networkId.isNotBlank() && network.id == jumpHost.networkId)
+        ) {
+            throw IOException(appContext.localized(R.string.tailscale_ssh_auth_invalid_route))
+        }
+        val namespace = network?.let { jumpHost.networkId.ifBlank { it.id } }
+        val candidates = NetworkFailover.candidates(jumpHost, network, ::probe)
+        if (candidates.size > 1 && candidates.first() != network) {
+            candidates.first()?.let { onRouteNotice(appContext.localized(R.string.net_prefer_backup, it.name)) }
+        }
+        for ((index, candidate) in candidates.withIndex()) {
+            val jump = newClient(heartbeat, awaitsTrust(jumpHost, namespace), candidate, namespace = namespace)
+            onJumpCreated?.invoke(jump)
+            try {
+                jump.connect(jumpHost.host, jumpHost.port)
+                authenticate(jump, jumpHost, authOwner)
+                if (heartbeat) configureClientHeartbeat(jump)
+                val channel = jump.newDirectConnection(targetHost, targetPort)
+                return DirectTunnel(channel, jump)
+            } catch (t: Throwable) {
+                runCatching { jump.socket?.close() }
+                runCatching { jump.disconnect() }
+                val next = candidates.getOrNull(index + 1) ?: throw t
+                val unreached = candidate != null && runCatching { jump.transport?.serverVersion }.getOrNull() == null
+                if (!t.worthFailover() && !(unreached && t is IOException)) throw t
+                onRouteNotice(appContext.localized(R.string.net_failover_to, candidate?.name.orEmpty(), next.name))
+            }
+        }
+        throw IllegalStateException("no network candidate")
     }
 
     companion object {

@@ -3,8 +3,6 @@ package com.briqt.moke.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.view.ViewTreeObserver
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -28,7 +26,10 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -50,7 +51,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.KeyboardAlt
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowUp
 import androidx.compose.material.icons.filled.KeyboardHide
@@ -59,15 +63,16 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -86,6 +91,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -94,6 +101,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -119,6 +128,7 @@ import com.briqt.moke.ui.theme.MokeDimens
 import com.briqt.moke.ui.theme.MokeMono
 import com.briqt.moke.ui.theme.extra
 import com.briqt.moke.ui.theme.MokeShapes
+import com.briqt.moke.ui.theme.mokeTextFieldColors
 import com.termux.view.TerminalView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
@@ -194,12 +204,16 @@ fun TerminalScreen(
     var showKeyboardModeDialog by remember(ts.id) { mutableStateOf(false) }
     var showInputDialog by remember(ts.id) { mutableStateOf(false) }
     var showSwipeDialog by remember(ts.id) { mutableStateOf(false) }
+    var showTelnetCharsetDialog by remember(ts.id) { mutableStateOf(false) }
+    var showTelnetBackspaceDialog by remember(ts.id) { mutableStateOf(false) }
+    val telnetCharset by ts.telnetCharset.collectAsState()
+    val telnetBackspace by ts.telnetBackspace.collectAsState()
     var swipeMode by remember(ts.id) { mutableStateOf(ScrollMode.SMART) }
     var closeTarget by remember(ts.id) { mutableStateOf<SessionCloseTarget?>(null) }
     var showNewTmux by remember(ts.id) { mutableStateOf(false) }
     fun requestClose() {
         keyboard?.hide()
-        if (requiresSessionCloseChoice(tmuxState, confirmClose, observeCurrent)) {
+        if (requiresSessionCloseChoice(tmuxState, confirmClose, observeCurrent, alive)) {
             closeTarget = freezeSessionCloseTarget(tmuxState, title, tmuxTargetLabel, observeCurrent)
         } else onClose()
     }
@@ -225,6 +239,11 @@ fun TerminalScreen(
     var panelOpen by remember(ts.id) { mutableStateOf(false) }
 
     var showComposer by remember(ts.id) { mutableStateOf(false) }
+    // 终端本地滚屏文本查找（浮在画布顶部，零 SIGWINCH）。
+    var searchOpen by remember(ts.id) { mutableStateOf(false) }
+    var searchQuery by remember(ts.id) { mutableStateOf("") }
+    var searchCurrent by remember(ts.id) { mutableIntStateOf(0) }
+    var searchTotal by remember(ts.id) { mutableIntStateOf(0) }
     // 顶栏 ⋮ 里的「修改标题」弹窗开关。
     var showTitleDialog by remember(ts.id) { mutableStateOf(false) }
     // 文本段草稿：提升到此，关闭 sheet 保留、发送后清空。
@@ -259,7 +278,8 @@ fun TerminalScreen(
     val imeInset = (WindowInsets.ime.getBottom(LocalDensity.current) -
         WindowInsets.navigationBars.getBottom(LocalDensity.current)).coerceAtLeast(0)
     val ownsInputWindow = !showTmux && !showForwards && !showTitleDialog && !showKeyboardModeDialog &&
-        !showInputDialog && !showSwipeDialog && closeTarget == null && !showNewTmux && view.isAttachedToWindow
+        !showInputDialog && !showSwipeDialog && !showTelnetCharsetDialog && !showTelnetBackspaceDialog &&
+        closeTarget == null && !showNewTmux && view.isAttachedToWindow
     LaunchedEffect(ts.id, inputBudget, imeInset, imeVisible, ownsInputWindow, windowFocused, inputAttempt) {
         when (imeFallback.update(imeInset, ownsInputWindow, inputBudget, imeVisible, windowFocused)) {
             TerminalImeAction.HIDE -> {
@@ -272,7 +292,7 @@ fun TerminalScreen(
                 }
             }
             TerminalImeAction.NOTICE -> {
-                if (!showComposer && !view.hasFocus()) view.requestFocus()
+                if (!showComposer && !searchOpen && !view.hasFocus()) view.requestFocus()
                 Toast.makeText(context, R.string.terminal_keyboard_space_hidden, Toast.LENGTH_SHORT).show()
             }
             TerminalImeAction.NONE -> Unit
@@ -302,6 +322,10 @@ fun TerminalScreen(
             view.setMokeScrollMode(ScrollMode.SMART.ordinal)
         }
         view.mokeOnTopRowChanged = java.util.function.IntConsumer { row -> topRow = row }
+        view.mokeSearchListener = TerminalView.MokeSearchListener { cur, total ->
+            searchCurrent = cur
+            searchTotal = total
+        }
         controller.fontSizeSp = fontSizeSp
         controller.onFontSizeSp = { sp -> onFontSize(sp); zoomHintSp = sp }
         // one-shot 粘滞修饰被输入法按键消费后，熄灭高亮（用一次即取消）；锁定态不受影响。
@@ -331,6 +355,8 @@ fun TerminalScreen(
                 controller.onKeyboardRequest = null
             }
             view.mokeCancelScroll()
+            view.clearMokeSearch()
+            view.mokeSearchListener = null
             view.mokeOnTopRowChanged = null
             view.mokeOnUserInput = null
             view.mokeOnInputContextChanged = null
@@ -445,9 +471,26 @@ fun TerminalScreen(
             syncMods(controller, cleaned)
         }
     }
+    var searchFocusToken by remember(ts.id) { mutableIntStateOf(0) }
+    fun closeSearch() {
+        searchOpen = false
+        searchQuery = ""
+        searchCurrent = 0
+        searchTotal = 0
+        view.clearMokeSearch()
+        keyboard?.hide()
+        view.requestFocus()
+    }
+    LaunchedEffect(ts.id, searchOpen, searchQuery) {
+        view.setMokeSearchQuery(if (searchOpen) searchQuery else "")
+    }
     // 返回键先收起浮在终端上的东西，再离开终端页。
-    BackHandler(enabled = tappedLink != null || panelOpen) {
-        if (tappedLink != null) tappedLink = null else panelOpen = false
+    BackHandler(enabled = tappedLink != null || panelOpen || searchOpen) {
+        when {
+            tappedLink != null -> tappedLink = null
+            panelOpen -> panelOpen = false
+            searchOpen -> closeSearch()
+        }
     }
 
     Scaffold(
@@ -456,7 +499,8 @@ fun TerminalScreen(
             // 单行顶栏：会话名、协议、延迟排在同一行。状态栏保持可见。
             TerminalTopBar(
                 title = title,
-                useMosh = ts.host.useMosh,
+                protocol = ts.host.protocol,
+                isTelnet = ts.host.isTelnet,
                 alive = alive,
                 fontSizeSp = fontSizeSp,
                 extraKeysVisible = extraKeysVisible,
@@ -464,6 +508,13 @@ fun TerminalScreen(
                 onOpenTmux = { keyboard?.hide(); onOpenTmux() },
                 forwardCount = forwardEntries.size,
                 onOpenForwards = { keyboard?.hide(); showForwards = true },
+                onOpenSearch = {
+                    panelOpen = false
+                    showComposer = false
+                    tappedLink = null
+                    searchOpen = true
+                    searchFocusToken++
+                },
                 onFontSize = onFontSize,
                 onInput = { view.mokeCancelScroll(); showInputDialog = true },
                 onToggleExtraKeys = onToggleExtraKeys,
@@ -499,13 +550,31 @@ fun TerminalScreen(
                         factory = { view },
                         modifier = Modifier.fillMaxSize(),
                     )
-                    // 缩放提示浮层：字号 + 百分比，非默认给「恢复默认」。
-                    zoomHintSp?.let { sp ->
-                        ZoomHint(
-                            sp = sp,
-                            onResetDefault = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+                    if (searchOpen) {
+                        TerminalSearchBar(
+                            query = searchQuery,
+                            current = searchCurrent,
+                            total = searchTotal,
+                            focusToken = searchFocusToken,
+                            onQueryChange = { searchQuery = it },
+                            onPrev = { view.findMokeSearchPrev() },
+                            onNext = { view.findMokeSearchNext() },
+                            onClose = ::closeSearch,
+                            onRequestKeyboard = requestKeyboard,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                         )
+                    }
+                    // 缩放提示浮层：字号 + 百分比，非默认给「恢复默认」。
+                    if (!searchOpen) {
+                        zoomHintSp?.let { sp ->
+                            ZoomHint(
+                                sp = sp,
+                                onResetDefault = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+                            )
+                        }
                     }
                     // 「跳到底部」：只在真的翻进历史时出现。翻到几百行深处后，回底部原本只能反复滑动，
                     // 或者随便敲个键——但敲键会把字节真发给远端，在别人的 shell 里不是无害动作。
@@ -514,7 +583,7 @@ fun TerminalScreen(
                         onClick = { controller.scrollToBottom() },
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp),
                     )
-                    if (swipeMode != ScrollMode.SMART && zoomHintSp == null && !panelOpen && !showComposer && tappedLink == null) {
+                    if (swipeMode != ScrollMode.SMART && zoomHintSp == null && !searchOpen && !panelOpen && !showComposer && tappedLink == null) {
                         TemporarySwipeHint(
                             mode = swipeMode,
                             onAutomatic = {
@@ -701,10 +770,29 @@ fun TerminalScreen(
         TerminalInputDialog(
             keyboardMode = keyboardMode,
             swipeMode = swipeMode,
+            isTelnet = ts.host.isTelnet,
+            telnetCharset = telnetCharset,
+            telnetBackspace = telnetBackspace,
             onKeyboard = { showInputDialog = false; controller.showKeyboard() },
             onKeyboardMode = { showInputDialog = false; showKeyboardModeDialog = true },
             onSwipeMode = { showInputDialog = false; showSwipeDialog = true },
+            onTelnetCharset = { showInputDialog = false; showTelnetCharsetDialog = true },
+            onTelnetBackspace = { showInputDialog = false; showTelnetBackspaceDialog = true },
             onDismiss = { showInputDialog = false },
+        )
+    }
+    if (showTelnetCharsetDialog) {
+        TelnetCharsetDialog(
+            current = telnetCharset,
+            onPick = { ts.setTelnetCharset(it); showTelnetCharsetDialog = false },
+            onDismiss = { showTelnetCharsetDialog = false },
+        )
+    }
+    if (showTelnetBackspaceDialog) {
+        TelnetBackspaceDialog(
+            current = telnetBackspace,
+            onPick = { ts.setTelnetBackspace(it); showTelnetBackspaceDialog = false },
+            onDismiss = { showTelnetBackspaceDialog = false },
         )
     }
     if (showSwipeDialog) {
@@ -852,7 +940,8 @@ fun fmtFontSize(sp: Float): String =
 @Composable
 private fun TerminalTopBar(
     title: String,
-    useMosh: Boolean,
+    protocol: String,
+    isTelnet: Boolean,
     alive: Boolean,
     fontSizeSp: Float,
     extraKeysVisible: Boolean,
@@ -860,6 +949,7 @@ private fun TerminalTopBar(
     onOpenTmux: () -> Unit,
     forwardCount: Int,
     onOpenForwards: () -> Unit,
+    onOpenSearch: () -> Unit,
     onFontSize: (Float) -> Unit,
     onInput: () -> Unit,
     onToggleExtraKeys: () -> Unit,
@@ -897,7 +987,7 @@ private fun TerminalTopBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Box(Modifier.padding(start = 6.dp)) { ProtocolBadge(useMosh) }
+                Box(Modifier.padding(start = 6.dp)) { ProtocolBadge(protocol) }
                 if (!alive) Text(
                     "· " + stringResource(R.string.offline),
                     fontFamily = MokeMono,
@@ -908,7 +998,7 @@ private fun TerminalTopBar(
                 )
             }
             // 端口转发：只在有转发时出现（交互原则 P1），角标 = 转发条数；点开即转发面板。
-            if (forwardCount > 0) {
+            if (!isTelnet && forwardCount > 0) {
                 IconButton(onClick = onOpenForwards) {
                     BadgedBox(
                         badge = {
@@ -919,57 +1009,82 @@ private fun TerminalTopBar(
                     }
                 }
             }
-            // Keep discovery/retry and the known list count stable. Read feedback belongs to the
-            // sheet, and the count is never proof of this terminal's current attachment.
-            IconButton(onClick = onOpenTmux) {
-                BadgedBox(
-                    badge = {
-                        if (tmuxCount > 0) {
-                            CountBadge(tmuxCount.toString())
-                        }
-                    },
-                ) {
-                    Icon(Icons.Filled.Dashboard, contentDescription = stringResource(R.string.tmux_open), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!isTelnet) {
+                IconButton(onClick = onOpenFiles) {
+                    Icon(
+                        Icons.Filled.Folder,
+                        contentDescription = stringResource(R.string.files_open),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                // Keep discovery/retry and the known list count stable. Read feedback belongs to the
+                // sheet, and the count is never proof of this terminal's current attachment.
+                IconButton(onClick = onOpenTmux) {
+                    BadgedBox(
+                        badge = {
+                            if (tmuxCount > 0) {
+                                CountBadge(tmuxCount.toString())
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Filled.Dashboard, contentDescription = stringResource(R.string.tmux_open), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
-            // 右上角折叠菜单：底部快捷键显隐 · 字号 ±0.5 · 恢复默认字号。
+            // 右上角折叠菜单：会话工具 · 视图与输入 · 关闭连接（三组两分隔线，交互原则 P5）。
             var menuOpen by remember { mutableStateOf(false) }
             Box {
                 IconButton(onClick = { menuOpen = true }) {
                     Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 // offset 把菜单右缘推到贴近屏幕右侧（抵消锚点内边距造成的缝隙）。
-                DropdownMenu(
+                MokeDropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
                     offset = androidx.compose.ui.unit.DpOffset(x = 8.dp, y = 0.dp),
                 ) {
-                    // 菜单文字统一 bodyMedium、图标 20dp，避免偏大。
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.terminal_find)) },
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        onClick = { menuOpen = false; onOpenSearch() },
+                    )
+                    if (!isTelnet) {
+                        // 端口转发的主入口（交互原则 P2）；顶栏图标与 localhost 链接都只是它的快捷方式。
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.menu_port_forward)) },
+                            leadingIcon = { Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            onClick = { menuOpen = false; onOpenForwards() },
+                        )
+                    }
                     // 会话标题：自定义标题（覆盖动态标题）。
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.session_set_title), style = MaterialTheme.typography.bodyMedium) },
+                        text = { Text(stringResource(R.string.session_set_title)) },
                         leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = { menuOpen = false; onSetTitle() },
                     )
-                    // 文件：主入口在这里——从会话进才拿得到"终端当前目录"，也才谈得上把路径发回终端。
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.files_open), style = MaterialTheme.typography.bodyMedium) },
-                        leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        onClick = { menuOpen = false; onOpenFiles() },
-                    )
-                    // 端口转发的主入口（交互原则 P2）；顶栏图标与 localhost 链接都只是它的快捷方式。
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.menu_port_forward), style = MaterialTheme.typography.bodyMedium) },
-                        leadingIcon = { Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        onClick = { menuOpen = false; onOpenForwards() },
-                    )
                     HorizontalDivider()
-                    // 字号步进（点 ± 不关闭菜单，便于连续调整）。
+                    // 字号步进（点 ± 不关闭菜单，便于连续调整；带 20dp 前置图标与下方菜单项像素级左对齐）。
                     Row(
-                        modifier = Modifier.padding(start = 16.dp, end = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .padding(start = 12.dp, end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(stringResource(R.string.font_size), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface)
+                        Icon(
+                            Icons.Filled.FormatSize,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            stringResource(R.string.font_size),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 12.dp).weight(1f),
+                        )
                         IconButton(onClick = { onFontSize(fontSizeSp - 0.5f) }, modifier = Modifier.size(36.dp)) {
                             Icon(Icons.Filled.Remove, contentDescription = stringResource(R.string.decrease), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
                         }
@@ -977,7 +1092,6 @@ private fun TerminalTopBar(
                         IconButton(onClick = { onFontSize(fontSizeSp + 0.5f) }, modifier = Modifier.size(36.dp)) {
                             Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.increase), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
                         }
-                        // 恢复默认并进同一行：⋮ 保持在 8 项以内（交互原则 P5），给「端口转发」腾位置。
                         IconButton(
                             onClick = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
                             enabled = fontSizeSp != TerminalController.DEFAULT_FONT_SIZE_SP,
@@ -986,15 +1100,14 @@ private fun TerminalTopBar(
                             Icon(Icons.Filled.RestartAlt, contentDescription = stringResource(R.string.reset_font_size), modifier = Modifier.size(18.dp))
                         }
                     }
-                    HorizontalDivider()
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.terminal_input), style = MaterialTheme.typography.bodyMedium) },
+                        text = { Text(stringResource(R.string.terminal_input)) },
                         leadingIcon = { Icon(Icons.Filled.KeyboardAlt, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = { menuOpen = false; onInput() },
                     )
                     // 显示 / 隐藏底部快捷键条（双箭头表意“底部工具条上/下”）。
                     DropdownMenuItem(
-                        text = { Text(if (extraKeysVisible) stringResource(R.string.hide_extra_keys) else stringResource(R.string.show_extra_keys), style = MaterialTheme.typography.bodyMedium) },
+                        text = { Text(if (extraKeysVisible) stringResource(R.string.hide_extra_keys) else stringResource(R.string.show_extra_keys)) },
                         leadingIcon = {
                             Icon(
                                 if (extraKeysVisible) Icons.Filled.KeyboardDoubleArrowDown else Icons.Filled.KeyboardDoubleArrowUp,
@@ -1007,7 +1120,7 @@ private fun TerminalTopBar(
                     HorizontalDivider()
                     // The shared close layer separates disconnecting from ending the verified remote session.
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.close_connection), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) },
+                        text = { Text(stringResource(R.string.close_connection), color = MaterialTheme.colorScheme.error) },
                         leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
                         onClick = { menuOpen = false; onClose() },
                     )
@@ -1019,14 +1132,8 @@ private fun TerminalTopBar(
 
 private val NO_FORWARDS = kotlinx.coroutines.flow.MutableStateFlow(emptyList<PortForwards.Entry>())
 
-/** 用系统浏览器（或用户选的应用）打开链接；没有能处理的应用时给提示而不是崩溃。 */
-private fun openUrl(context: Context, url: String) {
-    runCatching {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }.onFailure {
-        Toast.makeText(context, context.getString(R.string.link_open_failed), Toast.LENGTH_SHORT).show()
-    }
-}
+/** 用应用内浏览器页签（Custom Tabs）或系统浏览器打开链接；没有能处理的应用时给提示而不是崩溃。 */
+private fun openUrl(context: Context, url: String) = openWebUrl(context, url)
 
 private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1139,6 +1246,91 @@ private fun ZoomHint(sp: Float, onResetDefault: () -> Unit, modifier: Modifier =
                 TextButton(onClick = onResetDefault) {
                     Text(stringResource(R.string.reset_default), color = MaterialTheme.colorScheme.inversePrimary)
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 终端顶部悬浮查找条：浮在 TerminalView 之上，绝不改变终端画布高度或触发远端 SIGWINCH。
+ */
+@Composable
+private fun TerminalSearchBar(
+    query: String,
+    current: Int,
+    total: Int,
+    focusToken: Int,
+    onQueryChange: (String) -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+    onRequestKeyboard: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(focusToken) {
+        runCatching {
+            focusRequester.requestFocus()
+            if (onRequestKeyboard()) keyboard?.show()
+        }
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = MokeShapes.card,
+        shadowElevation = 4.dp,
+        modifier = modifier
+            .widthIn(max = MokeDimens.terminalControlsMaxWidth)
+            .fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = {
+                    Text(
+                        stringResource(R.string.terminal_search_hint),
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                colors = mokeTextFieldColors(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onNext() }),
+                textStyle = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp)
+                    .focusRequester(focusRequester),
+            )
+            if (query.isNotEmpty()) {
+                Text(
+                    text = "$current/$total",
+                    fontFamily = MokeMono,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.widthIn(min = 42.dp).padding(horizontal = 4.dp),
+                )
+            }
+            IconButton(onClick = onPrev, enabled = total > 0, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = stringResource(R.string.terminal_search_prev))
+            }
+            IconButton(onClick = onNext, enabled = total > 0, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = stringResource(R.string.terminal_search_next))
+            }
+            IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close))
             }
         }
     }

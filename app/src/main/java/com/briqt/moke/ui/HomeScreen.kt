@@ -2,10 +2,6 @@ package com.briqt.moke.ui
 
 import androidx.compose.foundation.layout.heightIn
 
-import androidx.compose.foundation.lazy.itemsIndexed
-
-import androidx.compose.runtime.CompositionLocalProvider
-
 import android.app.Activity
 import android.os.Build
 import android.content.ClipData
@@ -35,12 +31,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Close
@@ -48,6 +41,7 @@ import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
@@ -68,10 +62,8 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -180,6 +172,7 @@ fun HomeScreen(
     onConnectHost: (Host) -> Unit,
     onReorderHosts: (List<Host>) -> Unit,
     onOpenSession: (String) -> Unit,
+    onOpenSessionFiles: (TermSession) -> Unit = {},
     onCloseSession: (String) -> Unit,
     onCloseEndedSessions: () -> Unit,
     onDuplicateSession: (String) -> Unit,
@@ -229,7 +222,7 @@ fun HomeScreen(
             val state = session.tmuxState.value
             val observeCurrent = observesCurrentTmux(session.host.useMosh,
                 session.host.persistence == SessionPersistence.TMUX, session.tmuxIntent)
-            if (requiresSessionCloseChoice(state, confirmClose, observeCurrent)) {
+            if (requiresSessionCloseChoice(state, confirmClose, observeCurrent, session.alive.value)) {
                 val viaJump = session.jumpHost?.let { closeResources.getString(R.string.tmux_via_jump, it.displayName) }.orEmpty()
                 val label = tmuxTargetLabel(session.host.protocol, session.host.username, session.host.host, session.host.port, viaJump)
                 pendingClose = id to freezeSessionCloseTarget(state, session.displayTitle.value, label, observeCurrent)
@@ -259,6 +252,10 @@ fun HomeScreen(
             }
         }
     }
+
+    // 已结束会话数：驱动会话页顶栏的「清理已结束」图标（按会话 id 收集，列表增减不打乱状态槽位）。
+    val endedCount = sessions.map { s -> key(s.id) { s.alive.collectAsState().value } }.count { !it }
+    var confirmClearEnded by remember { mutableStateOf(false) }
 
     // 三维自适应导航：窄屏用矮底栏；平板竖屏/手机横屏用顶置折叠侧栏；大屏横屏展开侧栏。
     val windowSpec = rememberWindowAdaptiveSpec()
@@ -315,19 +312,25 @@ fun HomeScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                 },
-                // 会话页把分组/排序收进标题栏右侧（两个紧凑胶囊）；连接页固定按项目分组、无排序，故不放按钮。
+                // 会话页：有已结束会话时出现「清理已结束」图标，多于一个会话时出现 ⋮（分组 / 排序单选）。
+                // 连接页固定按项目分组、手动排序，没有可选项，不放按钮。
                 actions = {
-                    when (tab) {
-                        HomeTab.Connections -> {}
-                        HomeTab.Sessions -> if (sessions.size > 1) GroupSortActions(
+                    if (tab == HomeTab.Sessions) {
+                        if (endedCount > 0) {
+                            IconButton(onClick = { confirmClearEnded = true }) {
+                                Icon(
+                                    Icons.Filled.DeleteSweep,
+                                    contentDescription = stringResource(R.string.sessions_clear_ended, endedCount),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (sessions.size > 1) SessionListMenu(
                             groupBy = sessionGroupBy,
-                            groupOptions = listOf(GroupBy.PROJECT, GroupBy.HOST, GroupBy.CONNECTION, GroupBy.NONE),
                             onGroupBy = onSessionGroupBy,
                             sortBy = sessionSortBy,
-                            sortOptions = listOf(SortBy.CREATED, SortBy.UPDATED, SortBy.MANUAL),
                             onSortBy = onSessionSortBy,
                         )
-                        HomeTab.Settings -> {}
                     }
                 },
                 // 44dp（与 iOS 导航栏同高）：一行标题加 48dp 触控按钮已够；标题在栏内垂直居中。
@@ -374,7 +377,7 @@ fun HomeScreen(
         ) { currentTab ->
             when (currentTab) {
                 HomeTab.Connections -> ConnectionsContent(padding, (hostsState as? ListState.Ready)?.items ?: hosts, hostGroupOrder, hostCollapsedGroups, onToggleHostGroupCollapse, onReorderHostGroups, onReorderHosts, onEditHost, onOpenHostFiles, onDuplicateHost, { pendingDeleteHost = it }, connect, networks, networkLive, hostsState, networkState, keys, keyState, onRetryReads, addHostFabTop.takeIf { showAddHostFab })
-                HomeTab.Sessions -> SessionsContent(padding, sessions, sessionGroupBy, sessionSortBy, onSessionGroupBy, onSessionSortBy, sessionGroupOrder, sessionCollapsedGroups, onToggleSessionGroupCollapse, onReorderSessionGroups, onOpenSession, closeRequest, onDuplicateSession, onReorderSessions, onCloseEndedSessions)
+                HomeTab.Sessions -> SessionsContent(padding, sessions, sessionGroupBy, sessionSortBy, onSessionSortBy, sessionGroupOrder, sessionCollapsedGroups, onToggleSessionGroupCollapse, onReorderSessionGroups, onOpenSession, onOpenSessionFiles, closeRequest, onDuplicateSession, onReorderSessions)
                 HomeTab.Settings -> SettingsMenuContent(
                     padding, keyboardMode, updateInfo, onOpenAppearance, onOpenTerminalSettings, onOpenAbout,
                     networks, networkLive, onOpenNetworks, networkState, keys, keyState, onOpenKeys, onOpenSync, syncSubtitle,
@@ -382,6 +385,17 @@ fun HomeScreen(
             }
         }
     }
+    }
+
+    if (confirmClearEnded && endedCount > 0) {
+        ConfirmDialog(
+            title = stringResource(R.string.sessions_clear_ended_title),
+            message = stringResource(R.string.sessions_clear_ended_confirm, endedCount),
+            confirmLabel = stringResource(R.string.action_clear),
+            destructive = true,
+            onConfirm = { confirmClearEnded = false; onCloseEndedSessions() },
+            onDismiss = { confirmClearEnded = false },
+        )
     }
 
     pendingDeleteHost?.let { host ->
@@ -501,7 +515,7 @@ private fun ConnectionsContent(
         when {
             h.jumpHostId.isNotBlank() && hostsState == ListState.Loading -> BadgeSpec(loadingHosts, neutral)
             h.jumpHostId.isNotBlank() && hostsState == ListState.Unreadable -> BadgeSpec(unreadableHosts, errorColor)
-            h.jumpHostId.isNotBlank() && jump == null -> BadgeSpec(deletedJump, errorColor)
+            h.jumpHostId.isNotBlank() && (jump == null || jump.isTelnet) -> BadgeSpec(deletedJump, errorColor)
             (jumpNeedsKey || hostNeedsKey) && keyState == ListState.Unreadable -> BadgeSpec(unreadableKeys, errorColor)
             jump != null && jumpNeedsKey && keyState is ListState.Ready && (jump.keyId.isBlank() || keysById[jump.keyId]?.privateKeyPem.isNullOrBlank()) -> BadgeSpec(deletedKey, errorColor)
             hostNeedsKey && keyState is ListState.Ready && (h.keyId.isBlank() || keysById[h.keyId]?.privateKeyPem.isNullOrBlank()) -> BadgeSpec(deletedKey, errorColor)
@@ -616,99 +630,59 @@ private fun ConnectionsContent(
 // 未分组分桶的哨兵键（不直接展示，展示时本地化为 R.string.ungrouped）。
 private const val UNGROUPED_KEY = "\u0000__ungrouped__"
 
-/**
- * 分组 / 排序控制（标题栏右侧两个紧凑胶囊：[▤ 值 ▾] [↕ 值 ▾]），连接页与会话页共用。
- * 两者正交；每页只传入适用维度子集。图标区分分组/排序，胶囊上显示当前值。
- */
+/** 会话页顶栏 ⋮：「分组」「排序」两组单选（当前项打勾），与文件页的 ⋮ 菜单同一形态。 */
 @Composable
-private fun GroupSortActions(
+private fun SessionListMenu(
     groupBy: GroupBy,
-    groupOptions: List<GroupBy>,
     onGroupBy: (GroupBy) -> Unit,
     sortBy: SortBy,
-    sortOptions: List<SortBy>,
     onSortBy: (SortBy) -> Unit,
-) {
-    Row(
-        modifier = Modifier.padding(end = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PickerChip(
-            label = stringResource(R.string.sort_group),
-            leadingIcon = Icons.Filled.Folder,
-            valueText = stringResource(groupBy.labelRes),
-            options = groupOptions.map { it to stringResource(it.labelRes) },
-            selected = groupBy,
-            onSelect = onGroupBy,
-            menuHeader = stringResource(R.string.group_menu_hint),
-        )
-        PickerChip(
-            label = stringResource(R.string.sort_label),
-            leadingIcon = Icons.AutoMirrored.Filled.Sort,
-            valueText = stringResource(sortBy.labelRes),
-            options = sortOptions.map { it to stringResource(it.labelRes) },
-            selected = sortBy,
-            onSelect = onSortBy,
-            menuHeader = stringResource(R.string.sort_menu_hint),
-        )
-    }
-}
-
-/** 通用下拉胶囊：显示「图标/标签 + 当前值 + ▾」，点开列出候选、当前项打勾。[leadingIcon] 非空则用图标取代文字标签（标签作无障碍描述）。 */
-@Composable
-private fun <T> PickerChip(
-    label: String,
-    valueText: String,
-    options: List<Pair<T, String>>,
-    selected: T,
-    onSelect: (T) -> Unit,
-    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
-    menuHeader: String? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        // 标题栏里的轻量下拉：透明底、紧凑，读作「图标 值 ▾」的内联控件，不做成突兀的实心块。
-        Surface(
-            onClick = { open = true },
-            shape = MokeShapes.control,
-            color = androidx.compose.ui.graphics.Color.Transparent,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (leadingIcon != null) {
-                    Icon(leadingIcon, contentDescription = label, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
-                } else {
-                    Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Text(valueText, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
-                Icon(Icons.Filled.ArrowDropDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-            }
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more))
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            // 顶部小字提示当前维度（如「选择分组」/「选择排序」），点明这个下拉是干嘛的（无分隔线，避免小菜单里太重）。
-            if (menuHeader != null) {
-                Text(
-                    menuHeader,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
-                )
+        MokeDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            MenuSectionLabel(stringResource(R.string.group_menu_hint))
+            listOf(GroupBy.PROJECT, GroupBy.HOST, GroupBy.CONNECTION, GroupBy.NONE).forEach { option ->
+                CheckedMenuItem(stringResource(option.labelRes), option == groupBy) { open = false; onGroupBy(option) }
             }
-            options.forEach { (value, text) ->
-                DropdownMenuItem(
-                    text = { Text(text) },
-                    onClick = { onSelect(value); open = false },
-                    trailingIcon = if (value == selected) {
-                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
-                    } else null,
-                )
+            HorizontalDivider()
+            MenuSectionLabel(stringResource(R.string.sort_menu_hint))
+            listOf(SortBy.CREATED, SortBy.UPDATED, SortBy.MANUAL).forEach { option ->
+                CheckedMenuItem(stringResource(option.labelRes), option == sortBy) { open = false; onSortBy(option) }
             }
         }
     }
+}
+
+@Composable
+private fun MenuSectionLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
+    )
+}
+
+@Composable
+private fun CheckedMenuItem(text: String, checked: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(text, fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal) },
+        onClick = onClick,
+        trailingIcon = if (checked) {
+            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+        } else null,
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .clip(MokeShapes.control)
+            .background(
+                if (checked) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                else Color.Transparent,
+            ),
+    )
 }
 
 /**
@@ -788,11 +762,12 @@ private fun HostCard(
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
-    // 副标题一行说清「怎么连」：地址 · 分组 · mosh（SSH 是默认，不标）· 网络（本地可知的问题用错误色）。
+    // 副标题一行说清「怎么连」：地址 · 分组 · 协议（SSH 是默认，不标；标 mosh 或 Telnet）· 网络（本地可知的问题用错误色）。
     val subtitle = androidx.compose.ui.text.buildAnnotatedString {
-        append("${host.username}@${host.host}:${host.port}")
+        if (!host.isTelnet && host.username.isNotBlank()) append("${host.username}@")
+        append("${host.host}:${host.port}")
         if (host.group.isNotBlank() && showGroup) append(" · ${host.group}")
-        if (host.useMosh) append(" · mosh")
+        if (host.isTelnet) append(" · Telnet") else if (host.useMosh) append(" · mosh")
         routeBadge?.let { route ->
             append(" · ")
             pushStyle(androidx.compose.ui.text.SpanStyle(color = route.color)); append(route.text); pop()
@@ -811,26 +786,28 @@ private fun HostCard(
                 IconButton(onClick = { onMenu(true) }) {
                     Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { onMenu(false) }) {
+                MokeDropdownMenu(expanded = menuOpen, onDismissRequest = { onMenu(false) }) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.host_edit)) },
-                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = { onMenu(false); onEdit() },
                     )
-                    // 文件：不开会话也能进（主入口仍是终端 ⋮，那里还能带上终端当前目录）。
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.files_open)) },
-                        leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null) },
-                        onClick = { onMenu(false); onFiles() },
-                    )
+                    if (!host.isTelnet) {
+                        // 文件：无存活会话也能独立进入；若存在同目标存活会话则默认定位到其当前目录。
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.files_open)) },
+                            leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            onClick = { onMenu(false); onFiles() },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.host_duplicate)) },
-                        leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = { onMenu(false); onDuplicate() },
                     )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.host_copy_command)) },
-                        leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null) },
+                        leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         onClick = {
                             onMenu(false)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -841,7 +818,7 @@ private fun HostCard(
                     HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
                         onClick = { onMenu(false); onDelete() },
                     )
                 }
@@ -849,13 +826,17 @@ private fun HostCard(
     }
 }
 
-/** 协议徽标：mosh 用正文墨色、SSH 用说明字色（不上彩色，彩色只留给状态）。背景块紧贴文字（去字体额外行距，收紧内边距），供连接列表 / 会话列表 / 终端顶栏共用。 */
+/** 协议徽标：mosh / Telnet 用正文墨色、SSH 用说明字色（不上彩色，彩色只留给状态）。背景块紧贴文字（去字体额外行距，收紧内边距），供连接列表 / 会话列表 / 终端顶栏共用。 */
 @Composable
-fun ProtocolBadge(mosh: Boolean) {
-    val color = if (mosh) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+fun ProtocolBadge(mosh: Boolean) = ProtocolBadge(if (mosh) "mosh" else "SSH")
+
+@Composable
+fun ProtocolBadge(protocol: String) {
+    val emphasized = protocol != "SSH"
+    val color = if (emphasized) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
     Surface(color = color.copy(alpha = MokeDimens.badgeAlpha), shape = MokeShapes.pill) {
         Text(
-            if (mosh) "mosh" else "SSH",
+            protocol,
             color = color,
             fontSize = 10.sp,
             lineHeight = 10.sp,
@@ -883,17 +864,16 @@ private fun SessionsContent(
     sessions: List<TermSession>,
     groupBy: GroupBy,
     sortBy: SortBy,
-    onGroupBy: (GroupBy) -> Unit,
     onSortBy: (SortBy) -> Unit,
     groupOrder: List<String>,
     collapsed: Set<String>,
     onToggleCollapse: (String) -> Unit,
     onReorderGroups: (List<String>) -> Unit,
     onOpen: (String) -> Unit,
+    onOpenFiles: (TermSession) -> Unit,
     onClose: (String) -> Unit,
     onDuplicate: (String) -> Unit,
     onReorder: (List<String>) -> Unit,
-    onCloseEnded: () -> Unit,
 ) {
     if (sessions.isEmpty()) {
         EmptyState(
@@ -904,6 +884,7 @@ private fun SessionsContent(
         )
         return
     }
+    val context = LocalContext.current
     val groupLabels = sessions.associate { ts ->
         val directory = key(ts.id) { ts.directory.collectAsState().value }
         ts.id to sessionGroupLabel(groupBy, ts.host, ts.scopeKey.targetStamp,
@@ -911,73 +892,50 @@ private fun SessionsContent(
     }
     fun keyOf(ts: TermSession): String = groupLabels.getValue(ts.id).key
     var editingTitleId by remember { mutableStateOf<String?>(null) }
-    // 长按会话弹出的菜单（修改标题、复制会话）：可拖动时由重排列表判定「长按后原地松手」，所以状态放在这层。
+    // 长按会话后原地松手弹出的菜单（与行尾 ⋮ 同一个）：长按由重排列表判定，所以状态放在这层。
     var menuFor by remember { mutableStateOf<String?>(null) }
-    val manual = sortBy == SortBy.MANUAL
+    // 拖动换位后立即按手动顺序显示，不等排序设置写入后回流（否则会闪回时间顺序一帧）。
+    var pendingManual by remember { mutableStateOf(false) }
+    LaunchedEffect(sortBy) { pendingManual = false }
+    val manual = sortBy == SortBy.MANUAL || pendingManual
     val cmp = sessionComparator(sortBy)
+    val switchedToManual = stringResource(R.string.sessions_sorted_manually)
 
-    // 已结束的会话会一直留在列表里（保留是为了「重新连接」），但一条条 × 太笨：
-    // 攒到四五条时清理成本比逐条关闭还高，所以有一条就给一个一次清空的入口。
-    val endedCount = sessions.count { !it.alive.collectAsState().value }
-    var confirmClearEnded by remember { mutableStateOf(false) }
-    Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
-        if (endedCount > 0) {
-            CenteredItem {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = { confirmClearEnded = true }) {
-                        Text(stringResource(R.string.sessions_clear_ended, endedCount))
-                    }
-                }
-            }
+    // 任何排序下手势都一致：长按后拖动 = 换位。非手动排序时换位即切到「手动」，并以当前所见顺序为准保存。
+    fun commitOrder(order: List<String>, visible: List<String>) {
+        // A long-press with slight finger jitter ends as a "drag" that moved nothing: not a reorder.
+        if (order == visible) return
+        onReorder(order)
+        if (!manual) {
+            pendingManual = true
+            onSortBy(SortBy.MANUAL)
+            Toast.makeText(context, switchedToManual, Toast.LENGTH_SHORT).show()
         }
-        if (confirmClearEnded && endedCount > 0) {
-            ConfirmDialog(
-                title = stringResource(R.string.sessions_clear_ended_title),
-                message = stringResource(R.string.sessions_clear_ended_confirm, endedCount),
-                confirmLabel = stringResource(R.string.action_clear),
-                destructive = true,
-                onConfirm = { confirmClearEnded = false; onCloseEnded() },
-                onDismiss = { confirmClearEnded = false },
+    }
+
+    val card: @Composable (TermSession, Boolean, Modifier) -> Unit = { ts, dragging, handle ->
+        CenteredItem {
+            SessionCard(
+                ts, onOpen = { onOpen(ts.id) }, onOpenFiles = { onOpenFiles(ts) }, onClose = { onClose(ts.id) },
+                onDuplicate = { onDuplicate(ts.id) }, onTitle = { editingTitleId = ts.id },
+                menuOpen = menuFor == ts.id, onMenu = { menuFor = if (it) ts.id else null },
+                dragHandle = handle, dragging = dragging,
             )
         }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
         if (groupBy == GroupBy.NONE) {
-            if (manual) {
-                // 无分组 + 手动：整列长按拖动重排（仅内存顺序）。
-                ReorderableColumn(
-                    items = sessions,
-                    key = { it.id },
-                    onReorder = { list -> onReorder(list.map { it.id }) },
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    spacing = SegmentGap,
-                    onItemHold = { menuFor = it.id },
-                ) { ts, dragging, handle ->
-                    CenteredItem {
-                        SessionCard(ts, onOpen = { onOpen(ts.id) }, onClose = { onClose(ts.id) }, onDuplicate = { onDuplicate(ts.id) }, onTitle = { editingTitleId = ts.id },
-                            menuOpen = menuFor == ts.id, onMenu = { menuFor = if (it) ts.id else null }, dragHandle = handle, dragging = dragging)
-                    }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(SegmentGap),
-                ) {
-                    val sorted = sessions.sortedWith(cmp)
-                    itemsIndexed(sorted, key = { _, it -> it.id }) { index, ts ->
-                        CenteredItem {
-                            CompositionLocalProvider(LocalRowPosition provides RowPosition(index, sorted.size)) {
-                                SessionCard(ts, onOpen = { onOpen(ts.id) }, onClose = { onClose(ts.id) },
-                                    onDuplicate = { onDuplicate(ts.id) }, onTitle = { editingTitleId = ts.id },
-                                    menuOpen = menuFor == ts.id, onMenu = { menuFor = if (it) ts.id else null })
-                            }
-                        }
-                    }
-                }
-            }
+            val ordered = if (manual) sessions else sessions.sortedWith(cmp)
+            ReorderableColumn(
+                items = ordered,
+                key = { it.id },
+                onReorder = { list -> commitOrder(list.map { it.id }, ordered.map { it.id }) },
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(vertical = 12.dp),
+                spacing = SegmentGap,
+                onItemHold = { menuFor = it.id },
+            ) { ts, dragging, handle -> card(ts, dragging, handle) }
         } else {
             // 分组显示顺序：内存顺序（过滤到当前存在的组）+ 首次出现的新组补末尾。
             val present = sessions.map { keyOf(it) }.distinct()
@@ -993,8 +951,10 @@ private fun SessionsContent(
                 collapsed = collapsed,
                 onReorderGroups = onReorderGroups,
                 onReorderItems = { groupKey, newItems ->
+                    // 底稿取当前所见顺序（时间排序时即各组排好序后的拼接），只替换被拖动的这一组。
+                    val base = if (manual) sessions.map { it.id } else groups.flatMap { g -> g.items.map { it.id } }
                     val members = sessions.filter { keyOf(it) == groupKey }.map { it.id }.toSet()
-                    onReorder(mergeSessionOrder(sessions.map { it.id }, newItems.map { it.id }.filter { it in members }))
+                    commitOrder(mergeSessionOrder(base, newItems.map { it.id }.filter { it in members }), base)
                 },
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp),
@@ -1013,16 +973,7 @@ private fun SessionsContent(
                         )
                     }
                 },
-            ) { ts, dragging, handle ->
-                // 手动排序时组内卡片可拖（接 handle）；创建/更新时间排序时按比较器排、卡片不可拖。
-                CenteredItem {
-                    SessionCard(
-                        ts, onOpen = { onOpen(ts.id) }, onClose = { onClose(ts.id) }, onDuplicate = { onDuplicate(ts.id) }, onTitle = { editingTitleId = ts.id },
-                        menuOpen = menuFor == ts.id, onMenu = { menuFor = if (it) ts.id else null },
-                        dragHandle = if (manual) handle else null, dragging = dragging,
-                    )
-                }
-            }
+            ) { ts, dragging, handle -> card(ts, dragging, handle) }
         }
     }
     sessions.firstOrNull { it.id == editingTitleId }?.let { session ->
@@ -1050,11 +1001,11 @@ private fun sessionComparator(sortBy: SortBy): Comparator<TermSession> = when (s
     else -> compareByDescending { it.startedAt }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SessionCard(
     ts: TermSession,
     onOpen: () -> Unit,
+    onOpenFiles: () -> Unit,
     onClose: () -> Unit,
     onDuplicate: () -> Unit,
     onTitle: () -> Unit,
@@ -1066,41 +1017,54 @@ private fun SessionCard(
     val title by ts.displayTitle.collectAsState()
     val alive by ts.alive.collectAsState()
     val ended = stringResource(R.string.session_ended_short)
-    // 副标题：连接名 · mosh（SSH 是默认，不标）· 已结束。
+    // 副标题：连接名 · mosh/Telnet（SSH 是默认，不标）· 已结束。
     val subtitle = androidx.compose.ui.text.AnnotatedString(buildString {
         append(ts.host.displayName)
-        if (ts.host.useMosh) append(" · mosh")
+        if (ts.host.isTelnet) append(" · Telnet") else if (ts.host.useMosh) append(" · mosh")
         if (!alive) append(" · ").append(ended)
     })
-    // 行上只留最常用的「关闭」；修改标题、复制会话收进长按菜单（单击仍是进入会话）。
-    Box {
-        ListRow(
-            icon = Icons.Filled.Terminal,
-            // 已结束的会话图标退成淡色，一眼区分还连着的。
-            iconTint = if (alive) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outline,
-            title = title,
-            subtitle = subtitle,
-            onClick = onOpen,
-            onLongClick = { onMenu(true) },
-            dragHandle = dragHandle,
-            dragging = dragging,
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_session), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    // 行尾与主机行一致用 ⋮：点按与长按打开同一份菜单（锚定行尾），破坏性的「关闭会话」放在分隔线后。
+    ListRow(
+        icon = Icons.Filled.Terminal,
+        // 已结束的会话图标退成淡色，一眼区分还连着的。
+        iconTint = if (alive) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outline,
+        title = title,
+        subtitle = subtitle,
+        onClick = onOpen,
+        onLongClick = { onMenu(true) },
+        dragHandle = dragHandle,
+        dragging = dragging,
+    ) {
+        Box {
+            IconButton(onClick = { onMenu(true) }) {
+                Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-        }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { onMenu(false) }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.session_set_title)) },
-                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-                onClick = { onMenu(false); onTitle() },
-            )
-            // 复制：用同一主机再开一个独立会话（新连接，非克隆 live 状态）；沿用标题并加不重复标记。
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.duplicate_session)) },
-                leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
-                onClick = { onMenu(false); onDuplicate() },
-            )
+            MokeDropdownMenu(expanded = menuOpen, onDismissRequest = { onMenu(false) }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.session_set_title)) },
+                    leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    onClick = { onMenu(false); onTitle() },
+                )
+                if (!ts.host.isTelnet) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.files_open)) },
+                        leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        onClick = { onMenu(false); onOpenFiles() },
+                    )
+                }
+                // 复制：用同一主机再开一个独立会话（新连接，非克隆 live 状态）；沿用标题并加不重复标记。
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.duplicate_session)) },
+                    leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    onClick = { onMenu(false); onDuplicate() },
+                )
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.close_session), color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
+                    onClick = { onMenu(false); onClose() },
+                )
+            }
         }
     }
 }

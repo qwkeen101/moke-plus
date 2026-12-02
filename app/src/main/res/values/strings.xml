@@ -24,7 +24,6 @@
     <string name="add_host">Add host</string>
     <string name="empty_hosts_title">No hosts yet</string>
     <string name="empty_hosts_hint">Tap + to add your first host</string>
-    <string name="sort_label">Sort</string>
     <string name="ungrouped">Ungrouped</string>
     <string name="drag_to_reorder">Drag to reorder</string>
     <string name="group_collapse">Collapse group</string>
@@ -112,6 +111,7 @@
     <string name="sessions_clear_ended">Clear ended (%1$d)</string>
     <string name="session_ended_short">ended</string>
     <string name="close_session">Close session</string>
+    <string name="sessions_sorted_manually">Switched to manual order</string>
     <string name="duplicate_session">Duplicate session</string>
     <string name="session_set_title">Set title</string>
     <string name="session_title_hint">Title</string>
@@ -124,7 +124,6 @@
     <string name="session_title_fields_hint">Leave empty to use automatic values. Each field is independent.</string>
 
     <!-- 排序方式 -->
-    <string name="sort_group">Group</string>
     <string name="sort_name">Name</string>
     <string name="sort_recent">Recent</string>
     <string name="sort_created">Created</string>
@@ -310,8 +309,15 @@
     <string name="files_folder_description">Folder: %1$s</string>
     <string name="files_file_description">File: %1$s</string>
     <string name="files_parent">Parent folder</string>
+    <string name="files_new_file">New file</string>
+    <string name="files_file_name">File name</string>
+    <string name="files_file_name_invalid">Enter a file name without slashes or line breaks. Don\'t use . or ..</string>
+    <string name="files_create_exists">A file or folder with this name already exists</string>
     <string name="files_new_folder">New folder</string>
     <string name="files_folder_name">Folder name</string>
+    <string name="files_filter_action">Filter</string>
+    <string name="files_filter_hint">Filter current folder</string>
+    <string name="files_filter_empty">No matching files</string>
     <string name="files_show_hidden">Show hidden files</string>
     <string name="files_sort_name">Sort by name</string>
     <string name="files_sort_time">Sort by time</string>
@@ -679,4 +685,67 @@
     <string name="tmux_rename_title">Rename tmux session</string>
     <string name="form_action_failed">Couldn\'t complete the action. Your input is kept. Try again.</string>
     <string name="extra_key_slot">Row %1$d, key %2$d: %3$s</string>
+
+    <!-- File rename / delete / built-in viewer & editor -->
+    <string name="files_action_open">Open</string>
+    <string name="files_open_external">Open in another app</string>
+    <string name="files_open_external_failed">No app can open this file</string>
+    <string name="files_rename_title">Rename</string>
+    <string name="files_entry_name">Name</string>
+    <string name="files_entry_name_invalid">Enter a valid name without slashes or line breaks. Don\'t use . or ..</string>
+    <string name="files_delete_file_title">Delete file?</string>
+    <string name="files_delete_file_confirm">Delete “%1$s”? This cannot be undone.</string>
+    <string name="files_delete_symlink_title">Delete symbolic link?</string>
+    <string name="files_delete_symlink_confirm">Delete link “%1$s”? Its target will not be deleted. This cannot be undone.</string>
+    <string name="files_delete_folder_title">Delete folder?</string>
+    <string name="files_delete_folder_confirm">Delete “%1$s” and all of its contents? This cannot be undone.</string>
+    <string name="viewer_mode_preview">Preview</string>
+    <string name="viewer_mode_source">Source</string>
+    <string name="viewer_mode_edit">Edit</string>
+    <string name="viewer_action_undo">Undo</string>
+    <string name="viewer_action_redo">Redo</string>
+    <string name="viewer_action_find">Find in file</string>
+    <string name="viewer_wrap_lines">Wrap lines</string>
+    <string name="viewer_search_hint">Find in file</string>
+    <string name="viewer_search_prev">Previous match</string>
+    <string name="viewer_search_next">Next match</string>
+    <string name="viewer_binary_message">Binary file cannot be previewed as text.</string>
+    <string name="viewer_oversized_text_message">This file is larger than %1$s. View the last 512 KB read-only, or download the full file.</string>
+    <string name="viewer_confirm_large_message">This file is %1$s. Previewing it downloads the whole file.</string>
+    <string name="viewer_continue_preview">Preview anyway</string>
+    <string name="viewer_loading_progress">Loaded %1$s of %2$s (%3$d%%)</string>
+    <string name="viewer_large_readonly_notice">Large file · Read-only</string>
+    <string name="viewer_large_markdown_notice">Large file · Read-only, showing source</string>
+    <string name="viewer_render_gone_message">Preview stopped. The file may be too large, or the page failed.</string>
+    <string name="viewer_jump_top">Go to top</string>
+    <string name="viewer_jump_bottom">Go to bottom</string>
+    <string name="viewer_view_tail_512k">View last 512 KB</string>
+    <string name="viewer_tail_banner">Showing last 512 KB (read-only)</string>
+    <string name="viewer_oversized_media_message">Files larger than %1$s cannot be previewed directly. Download the file to view it.</string>
+    <string name="viewer_lossy_readonly_notice">Contains unrecognized byte sequences · Read-only</string>
+    <string name="viewer_conflict_title">Remote file changed</string>
+    <string name="viewer_conflict_message">This file was modified on the server after you opened it. Overwrite the remote file?</string>
+    <string name="viewer_image_decode_failed">Could not decode this image.</string>
+    <string name="viewer_pdf_open_failed">Could not open this PDF document.</string>
+
+    <!-- Terminal local scrollback search -->
+    <string name="terminal_find">Find</string>
+    <string name="terminal_search_hint">Find in terminal</string>
+    <string name="terminal_search_prev">Previous match</string>
+    <string name="terminal_search_next">Next match</string>
+
+    <!-- Telnet -->
+    <string name="telnet_cleartext_hint">Telnet transmits in cleartext. Recommended over built-in Tailscale or a jump host on private networks.</string>
+    <string name="telnet_connecting">[moke] Connecting to %1$s (Telnet)…</string>
+    <string name="telnet_connection_lost">[Telnet connection lost: %1$s]</string>
+    <string name="field_telnet_charset">Character encoding</string>
+    <string name="telnet_charset_utf8">UTF-8</string>
+    <string name="telnet_charset_gb18030">GB18030 / GBK</string>
+    <string name="field_telnet_backspace">Backspace key</string>
+    <string name="telnet_backspace_del">Standard (DEL)</string>
+    <string name="telnet_backspace_del_desc">Sends 0x7F · Default for modern devices</string>
+    <string name="telnet_backspace_ctrl_h">Ctrl+H (^H)</string>
+    <string name="telnet_backspace_ctrl_h_desc">Sends 0x08 · For legacy switches and VTYs</string>
+    <string name="host_section_target">Target &amp; routing</string>
+    <string name="host_section_auth">Authentication &amp; session</string>
 </resources>
