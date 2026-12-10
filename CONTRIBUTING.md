@@ -14,10 +14,11 @@ Do not include passwords, private keys, tokens or other sensitive information in
 
 ## Build requirements
 
-Run the commands below from the repository root in a Bash environment with GNU coreutils, Git, curl, tar and unzip.
+Run the commands below from the repository root in a Bash environment with GNU coreutils, Python 3, Git, curl, tar and unzip.
 
 - **JDK 25**, matching CI; use the checked-in Gradle wrapper. Gradle, Android Gradle Plugin and Kotlin versions are locked in `gradle/wrapper/gradle-wrapper.properties` and `gradle/libs.versions.toml`.
-- **Android SDK platform 37**, with the Build-Tools required by the locked Android Gradle Plugin, and **NDK r30 (`30.0.16248370`)**. The app requires Android 11 or newer and packages only `arm64-v8a`.
+- **Android SDK platform 37.2**, with the Build-Tools required by the locked Android Gradle Plugin, and **NDK r30 (`30.0.16248370`)**. The app requires Android 11 or newer and packages only `arm64-v8a`.
+- **Rust**: install the exact version specified in `core/rust-toolchain.toml` with the `aarch64-linux-android` target. Rust dependencies are locked in `core/Cargo.toml` and `core/Cargo.lock`.
 - **Go**: install the exact version selected from `netbridge/go.mod` (`toolchain`, or `go` when omitted). The network builder rejects a different local version rather than downloading a toolchain. Go dependencies and gomobile/gobind are locked in `netbridge/go.mod` and `netbridge/go.sum`.
 
 Set the SDK and NDK paths, and create `local.properties` if it does not exist:
@@ -28,19 +29,21 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
 # local.properties: sdk.dir=/path/to/Android/sdk
 ```
 
-Both native build scripts accept `ANDROID_NDK_HOME` or `ANDROID_NDK`; `ANDROID_NDK_HOME` takes precedence.
+All three native build scripts accept `ANDROID_NDK_HOME` or `ANDROID_NDK`; `ANDROID_NDK_HOME` takes precedence.
 
-## Network bridge and debug build
+## Core engine, network bridge and debug build
 
-Every app build requires the Go network bridge:
+Every app build requires the Rust core engine and the Go network bridge:
 
 ```bash
+bash scripts/build-rust-core.sh
+bash scripts/verify-rust-core.sh check
 bash scripts/build-netbridge.sh
 bash scripts/verify-netbridge.sh check
 ./gradlew assembleDebug
 ```
 
-The builder creates `app/libs/netbridge.aar` and its content fingerprint. It reuses a verified current artifact; otherwise it rebuilds with the locked inputs. Gradle checks production Go sources, dependency locks, build settings and the AAR's digest before building. Missing, stale or damaged artifacts must be rebuilt with the builder; Gradle does not rebuild them automatically. Do not copy an AAR without its generated fingerprint or edit the fingerprint manually.
+The builders create `app/libs/rust-core` and `app/libs/netbridge.aar` together with their content fingerprints. Each reuses a verified current artifact; otherwise it rebuilds with the locked inputs. Gradle checks production sources, dependency locks, build settings and artifact digests before building. Missing, stale or damaged artifacts must be rebuilt with the corresponding builder; Gradle does not rebuild them automatically. Do not copy build outputs without their generated fingerprints or edit fingerprints manually.
 
 The debug APK is written to `app/build/outputs/apk/debug/`. Debug builds can omit the mosh native artifacts; mosh is then unavailable. The primary font and symbol fallbacks are checked in. CJK uses system fonts by default; other fonts can be downloaded or imported through font management.
 
@@ -52,7 +55,7 @@ bash scripts/build-mosh-native.sh arm64-v8a
 bash scripts/verify-bundled-fonts.sh apk app/build/outputs/apk/release/app-release.apk
 ```
 
-The mosh script builds `libtermux.so` from this repository's PTY JNI and `libmosh-client.so` from mosh 1.4.0 sources plus the pinned rjyo/mosh-android prebuilt libraries. Outputs are placed in `app/src/main/jniLibs/arm64-v8a/`. Rebuild them after changing the JNI or native build inputs; the binaries are not tracked in Git.
+The mosh script builds `libmosh-client.so` (16 KB page-aligned) from mosh 1.4.0 sources plus the pinned rjyo/mosh-android prebuilt libraries and places it in `app/src/main/jniLibs/arm64-v8a/`. Rebuild it after changing the mosh native build inputs; the binary is not tracked in Git.
 
 The font verifier checks packaged font contents and rejects missing, extra or mismatched resources. The release APK is written to `app/build/outputs/apk/release/`. Configure `MOKE_KEYSTORE`, `MOKE_KEYSTORE_PASSWORD`, `MOKE_KEY_ALIAS` and `MOKE_KEY_PASSWORD` for release signing. Without signing configuration, a local release build uses the debug key and is not a replacement for the published stable-signature APK.
 
@@ -62,7 +65,9 @@ Redistribution must meet the license and corresponding-source obligations in [TH
 
 ```bash
 ./gradlew testDebugUnitTest lintDebug
+(cd core && cargo test --workspace --locked)
 (cd netbridge && go test -race -count=1 -tags with_utls ./...)
+bash scripts/test-verify-rust-core.sh
 bash scripts/test-verify-netbridge.sh
 ```
 
@@ -72,7 +77,7 @@ The `with_utls` tag enables uTLS fingerprints and VLESS Reality in `internal/nod
 (cd netbridge && go test -race -count=1 -tags moshlab ./internal/relay)
 ```
 
-CI runs Go race tests, builds the network bridge and debug APK, verifies bundled fonts, and runs JVM tests and Android Lint. The release workflow additionally builds mosh native artifacts, signs the APK and verifies packaged native libraries and fonts.
+CI runs Rust tests and clippy, Go race tests, builds the Rust core, network bridge and debug APK, verifies bundled fonts, and runs JVM tests and Android Lint. The release workflow additionally builds mosh native artifacts, signs the APK and verifies packaged native libraries and fonts.
 
 ## Code conventions
 

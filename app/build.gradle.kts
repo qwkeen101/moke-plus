@@ -5,21 +5,38 @@ plugins {
 
 // 网络（tailnet / 代理 / mosh 中继）的 Go 部分：scripts/build-netbridge.sh 生成，不入库。
 val netbridgeAar = file("libs/netbridge.aar")
+// 通用核心引擎（Rust + UniFFI）：scripts/build-rust-core.sh 生成，不入库。
+val rustCoreDir = file("libs/rust-core")
 
 android {
     namespace = "com.briqt.moke"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.briqt.moke.plus"
         minSdk = 30
-        targetSdk = 35
-        versionCode = 82
-        versionName = "0.2.10"
+        targetSdk = 36
+        versionCode = 87
+        versionName = "0.2.11"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         // mosh native 仅打包 arm64-v8a（scripts/build-mosh-native.sh）。
         ndk { abiFilters += "arm64-v8a" }
+
+        // 可选崩溃上报端点：默认留空（源码自编译零外联），仅由官方构建期环境变量注入。
+        fun escapedBuildConfig(name: String): String =
+            (System.getenv(name) ?: "")
+                .replace("\r", "")
+                .replace("\n", "")
+                .trim()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+        buildConfigField("String", "CRASH_REPORT_URL", "\"${escapedBuildConfig("MOKE_CRASH_REPORT_URL")}\"")
+        buildConfigField("String", "CRASH_REPORT_TOKEN", "\"${escapedBuildConfig("MOKE_CRASH_REPORT_TOKEN")}\"")
     }
 
     signingConfigs {
@@ -63,6 +80,38 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.directories.add("libs/rust-core/jniLibs")
+            kotlin.directories.add("libs/rust-core/kotlin")
+        }
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            val hostLibDir = rustCoreDir.resolve("host")
+            it.inputs.dir(hostLibDir)
+                .withPropertyName("rustCoreHostLibs")
+                .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+            it.jvmArgs(
+                "--enable-native-access=ALL-UNNAMED",
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens=java.base/java.util=ALL-UNNAMED",
+                "--add-opens=java.base/java.io=ALL-UNNAMED",
+                "--add-opens=java.base/java.net=ALL-UNNAMED",
+                "--add-opens=java.base/java.security=ALL-UNNAMED",
+                "--add-opens=java.base/java.text=ALL-UNNAMED",
+                "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",
+                "--add-opens=java.desktop/java.awt.font=ALL-UNNAMED",
+            )
+            it.systemProperty("jna.library.path", hostLibDir.absolutePath)
+            for (prop in listOf("http.proxyHost", "http.proxyPort", "https.proxyHost", "https.proxyPort", "http.nonProxyHosts", "https.nonProxyHosts")) {
+                System.getProperty(prop)?.takeIf { v -> v.isNotBlank() }?.let { v -> it.systemProperty(prop, v) }
+            }
+        }
     }
 
     packaging {
@@ -111,6 +160,7 @@ dependencies {
     implementation(libs.androidx.browser)
 
     implementation(files(netbridgeAar))
+    implementation(variantOf(libs.jna) { artifactType("aar") })
 
     // SSH 传输（引导 + 交互）
     implementation(libs.sshj)
@@ -122,6 +172,9 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+    testImplementation(libs.jna)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
@@ -130,7 +183,13 @@ dependencies {
 tasks.matching { it.name == "preBuild" }.configureEach {
     doFirst {
         // Verification only: never download fonts/tools or rebuild the Go/webviewer artifacts here.
-        for (script in listOf("scripts/verify-netbridge.sh", "scripts/verify-bundled-fonts.sh", "scripts/verify-webviewer.sh")) {
+        for (script in listOf(
+            "scripts/verify-netbridge.sh",
+            "scripts/verify-rust-core.sh",
+            "scripts/verify-elf-alignment.sh",
+            "scripts/verify-bundled-fonts.sh",
+            "scripts/verify-webviewer.sh",
+        )) {
             val process = try {
                 ProcessBuilder("bash", rootProject.file(script).absolutePath, "check")
                     .directory(rootProject.projectDir)

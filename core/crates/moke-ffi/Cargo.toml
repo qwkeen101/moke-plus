@@ -1,0 +1,16 @@
+[package]
+name = "moke-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "moke_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+moke-pty = { workspace = true }
+moke-sync = { workspace = true }
+moke-telnet = { workspace = true }
+uniffi = { workspace = true }

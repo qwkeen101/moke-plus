@@ -6,7 +6,7 @@
 
 `terminal-emulator/` 与 `terminal-view/` 来自 [termux/termux-app](https://github.com/termux/termux-app)，源自 [Android Terminal Emulator](https://github.com/jackpal/Android-Terminal-Emulator)（Jack Palevich 等），采用 **Apache License 2.0**，全文见 [LICENSE-APACHE-2.0.txt](LICENSE-APACHE-2.0.txt)。
 
-本项目修改了会话传输、PTY JNI、鼠标与粘贴模式查询、终端通知、排版、滑动处理与滚屏文本查找。具体修改见 [terminal-emulator/README.md](terminal-emulator/README.md) 与 [terminal-view/README.md](terminal-view/README.md)。
+本项目移除了本地 PTY JNI，并修改了会话传输、鼠标与粘贴模式查询、终端通知、排版、滑动处理与滚屏文本查找。具体修改见 [terminal-emulator/README.md](terminal-emulator/README.md) 与 [terminal-view/README.md](terminal-view/README.md)。
 
 ## 随 APK 分发的字体
 
@@ -60,13 +60,18 @@
 | [sagernet/ws](https://github.com/SagerNet/ws)、[sagernet/smux](https://github.com/SagerNet/smux) | MIT | WebSocket 传输、多路复用 |
 | [go-yaml/yaml](https://github.com/go-yaml/yaml)（`gopkg.in/yaml.v3`） | MIT 与 Apache-2.0 | 解析 Clash YAML 订阅 |
 | Go 运行时与 `golang.org/x/*` | BSD-3-Clause | 网络桥接 |
+| [UniFFI](https://github.com/mozilla/uniffi-rs)（`uniffi`） | MPL-2.0 | Rust 与 Kotlin 跨语言绑定 |
+| [encoding_rs](https://github.com/hsivonen/encoding_rs) | Apache-2.0 / MIT 与 BSD-3-Clause | Telnet 字符编码流式转换 |
+| [RustCrypto](https://github.com/RustCrypto)（`argon2`、`aes-gcm`、`zeroize`） | MIT / Apache-2.0 | 备份快照密钥派生与认证加密 |
+| [Java Native Access (JNA)](https://github.com/java-native-access/jna) | Apache-2.0（Apache-2.0 / LGPL-2.1+ 双许可，按 Apache-2.0 使用） | 原生动态库加载桥接 |
+| Rust 标准库及传递 crate | MIT / Apache-2.0 等宽松许可 | 核心引擎运行时 |
 | AndroidX / Jetpack Compose / Material3（含 AndroidX Browser） | Apache-2.0 | Android 界面与浏览器登录 |
 | Kotlin 标准库与协程 | Apache-2.0 | 语言运行时 |
 | [CodeMirror 6](https://codemirror.net/)（含 [Lezer](https://lezer.codemirror.net/)） | MIT | 内置文件查看与编辑 |
 | [marked](https://github.com/markedjs/marked) | MIT | Markdown 离线渲染 |
 | [DOMPurify](https://github.com/cure53/DOMPurify) | Apache-2.0（Apache-2.0 / MPL-2.0 双许可，按 Apache-2.0 使用） | HTML 净化 |
 
-Android 依赖版本见 `gradle/libs.versions.toml`；内置文件查看器前端依赖与校验值见 `webviewer/package.json` 与 `webviewer/package-lock.json`；Go 依赖的选定版本见 `netbridge/go.mod`，校验值见 `netbridge/go.sum`。其他 Go 模块保留各自许可，例如 `github.com/tailscale/wireguard-go` 为 MIT、`gvisor.dev/gvisor` 为 Apache-2.0。sing-box 系列为 GPL-3.0-or-later，与本项目的 GPL-3.0-or-later 兼容；分发 APK 时须一并提供对应源码。
+Android 依赖版本见 `gradle/libs.versions.toml`；内置文件查看器前端依赖与校验值见 `webviewer/package.json` 与 `webviewer/package-lock.json`；Rust 核心模块依赖与校验值见 `core/Cargo.toml` 与 `core/Cargo.lock`；Go 依赖的选定版本见 `netbridge/go.mod`，校验值见 `netbridge/go.sum`。其他 Go 模块保留各自许可，例如 `github.com/tailscale/wireguard-go` 为 MIT、`gvisor.dev/gvisor` 为 Apache-2.0。sing-box 系列为 GPL-3.0-or-later，与本项目的 GPL-3.0-or-later 兼容；分发 APK 时须一并提供对应源码。
 
 ## mosh native 与分发义务
 

@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RateReview
@@ -87,6 +88,8 @@ fun AboutScreen(
     onCheckUpdate: suspend (Boolean) -> UpdateStatus = { UpdateStatus.Idle },
     onDownloadUpdate: (tag: String, apkUrl: String, apkSize: Long) -> Unit = { _, _, _ -> },
     onCancelDownload: () -> Unit = {},
+    crashReportCount: Int = 0,
+    onOpenDiagnostics: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -113,6 +116,16 @@ fun AboutScreen(
                 )
             } ?: UpdateStatus.Idle
         )
+    }
+    LaunchedEffect(updateInfo) {
+        if (update is UpdateStatus.Idle && updateInfo != null) {
+            update = UpdateStatus.Available(
+                latest = updateInfo.tag,
+                url = updateInfo.url.ifBlank { "${UpdateChecker.REPO_URL}/releases/latest" },
+                apkUrl = updateInfo.apkUrl,
+                apkSize = updateInfo.apkSize,
+            )
+        }
     }
 
     val permHintText = stringResource(R.string.update_install_permission_hint)
@@ -260,6 +273,17 @@ fun AboutScreen(
                     selectedProxy?.let { "${it.name} (${proxyTypeLabel(it.proxyType)})" }
                         ?: stringResource(R.string.update_network_direct),
                     onClick = { pickingNetwork = true },
+                )
+
+                NavRow(
+                    Icons.Filled.BugReport,
+                    stringResource(R.string.diag_title),
+                    if (crashReportCount > 0) {
+                        stringResource(R.string.diag_subtitle_count, crashReportCount)
+                    } else {
+                        stringResource(R.string.diag_subtitle_empty)
+                    },
+                    onClick = onOpenDiagnostics,
                 )
 
                 NavRow(

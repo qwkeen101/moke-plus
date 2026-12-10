@@ -41,6 +41,33 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun `pickLatest via Rust semver preserves apk download metadata`() {
+        val older = ReleaseEntry(
+            tag = "v0.2.10",
+            url = "https://github.com/qwkeen101/moke-plus/releases/tag/v0.2.10",
+            prerelease = false,
+            draft = false,
+            apkUrl = "https://example.com/moke-plus-v0.2.10.apk",
+            apkName = "moke-plus-v0.2.10.apk",
+            apkSize = 10_000L,
+        )
+        val newer = ReleaseEntry(
+            tag = "v0.2.11",
+            url = "https://github.com/qwkeen101/moke-plus/releases/tag/v0.2.11",
+            prerelease = false,
+            draft = false,
+            apkUrl = "https://example.com/moke-plus-v0.2.11.apk",
+            apkName = "moke-plus-v0.2.11.apk",
+            apkSize = 35_000_000L,
+        )
+        val picked = UpdateChecker.pickLatest(listOf(older, newer), includePrerelease = false)
+        assertEquals("v0.2.11", picked?.tag)
+        assertEquals("https://example.com/moke-plus-v0.2.11.apk", picked?.apkUrl)
+        assertEquals("moke-plus-v0.2.11.apk", picked?.apkName)
+        assertEquals(35_000_000L, picked?.apkSize)
+    }
+
+    @Test
     fun `remote placeholder dns preserves original hostname without resolving`() {
         val addr = AppUpdater.RemotePlaceholderDns.lookup("api.github.com").single()
         val socketAddr = InetSocketAddress(addr, 443)
