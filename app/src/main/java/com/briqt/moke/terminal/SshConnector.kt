@@ -35,8 +35,13 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class SshConnector(
     context: Context,
+    private val knownHosts: KnownHosts,
     private val onNotice: (String) -> Unit = {},
 ) {
+    constructor(context: Context, onNotice: (String) -> Unit = {}) : this(
+        context, (context.applicationContext as? MokeApplication)?.knownHosts ?: KnownHosts(context.applicationContext), onNotice,
+    )
+
     private val appContext = context.applicationContext
 
     /**
@@ -77,13 +82,13 @@ class SshConnector(
             if (network != null) {
                 socketFactory = NetworkSocketFactory((appContext as MokeApplication).networks, network)
             }
-            addHostKeyVerifier(MokeHostKeyVerifier(KnownHosts(appContext), appContext, onNotice, namespace))
+            addHostKeyVerifier(MokeHostKeyVerifier(knownHosts, appContext, onNotice, namespace))
         }
     }
 
     /** 这台主机的密钥还没被信任过，因而这次连接会停下来等用户确认。 */
     private fun awaitsTrust(host: Host, namespace: String?): Boolean =
-        !HostKeyPrompt.autoTrust && KnownHosts(appContext).stored(KnownHosts.idOf(host.host, host.port, namespace)) == null
+        !HostKeyPrompt.autoTrust && knownHosts.stored(KnownHosts.idOf(host.host, host.port, namespace)) == null
 
     /**
      * 连上 [host] 并完成认证；[jumpHost] 非空时先连它、再经 direct-tcpip 到目标。

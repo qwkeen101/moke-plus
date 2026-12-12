@@ -20,8 +20,8 @@ android {
         applicationId = "com.briqt.moke.plus"
         minSdk = 30
         targetSdk = 36
-        versionCode = 87
-        versionName = "0.2.11"
+        versionCode = 88
+        versionName = "0.2.12"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         // mosh native 仅打包 arm64-v8a（scripts/build-mosh-native.sh）。
@@ -59,7 +59,8 @@ android {
             isDebuggable = true
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
