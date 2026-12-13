@@ -15,9 +15,13 @@ printf 'package fixture\n// production one\n' > "$FIXTURE/netbridge/bridge.go"
 printf 'package fixture\n// test one\n' > "$FIXTURE/netbridge/bridge_test.go"
 printf 'Pkg.Revision = 30.0.16248370\n' > "$FIXTURE/ndk/source.properties"
 
-ndk_bin="$FIXTURE/ndk/toolchains/llvm/prebuilt/$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64/bin"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) host_os=windows ;;
+  *) host_os="$(uname -s | tr '[:upper:]' '[:lower:]')" ;;
+esac
+ndk_bin="$FIXTURE/ndk/toolchains/llvm/prebuilt/${host_os}-x86_64/bin"
 mkdir -p "$ndk_bin" "$FIXTURE/module-cache/dep" "$FIXTURE/module-cache/tool"
-touch "$ndk_bin/aarch64-linux-android30-clang"
+printf '#!/usr/bin/env bash\n' > "$ndk_bin/aarch64-linux-android30-clang"
 chmod +x "$ndk_bin/aarch64-linux-android30-clang"
 export TEST_MODULE="$FIXTURE/module-cache/dep"
 printf 'Permission is hereby granted, free of charge. Not licensed under the GNU General Public License.\n' > "$TEST_MODULE/LICENSE"

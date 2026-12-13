@@ -50,13 +50,40 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Audit the Android build graph and host binding tools from the pinned local module cache.
+IS_WINDOWS=false
 case "$(uname -s)" in
   Linux) host_tag=linux-x86_64 ;;
   Darwin) host_tag=darwin-x86_64 ;;
+  MINGW*|MSYS*|CYGWIN*)
+    IS_WINDOWS=true
+    host_tag=windows-x86_64
+    ;;
   *) echo "Unsupported NDK host" >&2; exit 1 ;;
 esac
+
+native_path() {
+  if [ "$IS_WINDOWS" = true ] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+PYTHON=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+    PYTHON="$cand"
+    break
+  fi
+done
+[ -n "$PYTHON" ] || { echo "Missing Python 3" >&2; exit 1; }
+
 cc="$NDK/toolchains/llvm/prebuilt/$host_tag/bin/aarch64-linux-android30-clang"
-[ -x "$cc" ] || { echo "Missing Android arm64 compiler: $cc" >&2; exit 1; }
+if [ "$IS_WINDOWS" = true ] && [ -f "${cc}.cmd" ]; then
+  cc="$(native_path "${cc}.cmd")"
+else
+  [ -x "$cc" ] || { echo "Missing Android arm64 compiler: $cc" >&2; exit 1; }
+fi
 (
   cd "$MODULE"
   export GOPROXY=off GONOPROXY=none GOSUMDB=off GOVCS="*:off"
@@ -67,16 +94,42 @@ cc="$NDK/toolchains/llvm/prebuilt/$host_tag/bin/aarch64-linux-android30-clang"
       return 1
     }
   }
-  GOOS=android GOARCH=arm64 CC="$cc" list_deps .
+  GOOS=android GOARCH=arm64 CC="$cc" list_deps -tags=with_utls .
   list_deps golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 ) > "$STAGE/modules.tsv"
 
 cache_dir="$(cd "$MODULE" && go env GOMODCACHE)"
-python3 - "$STAGE/modules.tsv" "$cache_dir" <<'PY_LICENSE'
+if [ "$IS_WINDOWS" = true ]; then
+  if [[ "$cache_dir" == /* ]]; then
+    cache_dir="$(native_path "$cache_dir")"
+  fi
+  # Normalize POSIX-style paths from bash test stubs for native Windows Python.
+  while IFS=$'\t' read -r m v d; do
+    [ -n "$m" ] || continue
+    if [[ "$d" == /* ]]; then d="$(native_path "$d")"; fi
+    printf '%s\t%s\t%s\n' "$m" "$v" "$d"
+  done < "$STAGE/modules.tsv" > "$STAGE/modules.win.tsv"
+  mv -f "$STAGE/modules.win.tsv" "$STAGE/modules.tsv"
+fi
+"$PYTHON" - "$(native_path "$STAGE/modules.tsv")" "$cache_dir" <<'PY_LICENSE'
 from pathlib import Path
 import os
 import re
 import sys
+
+# Documented GPL-3.0-or-later node-proxy libraries used by moke plus (see THIRD_PARTY_NOTICES.md).
+allowed_gpl3_modules = {
+    "github.com/sagernet/fswatch",
+    "github.com/sagernet/sing",
+    "github.com/sagernet/sing-box",
+    "github.com/sagernet/sing-quic",
+    "github.com/sagernet/sing-tun",
+    "github.com/sagernet/sing-vmess",
+}
+gpl3_license = re.compile(r"\bGNU General Public License\b.*\bversion 3\b", re.I)
+gpl3_section13 = re.compile(
+    r"13\. Use with the GNU Affero General Public License\..*?14\. Revised Versions of this License\.", re.I)
+agpl_license = re.compile(r"\bGNU Affero General Public License\b|\bAGPL\b", re.I)
 
 allowed = re.compile(
     r"Apache License,? (?:Version )?2\.0|Permission is hereby granted,? free of charge|"
@@ -98,12 +151,13 @@ def walk_error(error):
     raise error
 
 cache = Path(sys.argv[2]).resolve()
-modules = sorted(set(Path(sys.argv[1]).read_text().splitlines()) - {""})
+modules = sorted(set(Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()) - {""})
 for row in modules:
     module, version, directory = row.split("\t")
     root = Path(directory)
     if not version or not root.is_absolute() or not root.is_dir() or not root.resolve().is_relative_to(cache):
         sys.exit(f"Missing cached dependency: {module}@{version}")
+    allow_gpl3 = module in allowed_gpl3_modules
     approved = False
     for parent, dirs, files in os.walk(root, onerror=walk_error):
         dirs.sort()
@@ -114,13 +168,21 @@ for row in modules:
             if not in_collection and not name.lower().startswith(("license", "licence", "copying", "unlicense")):
                 continue
             path = Path(parent, name)
+            rel_posix = path.relative_to(root).as_posix()
             content = " ".join(path.read_text(encoding="utf-8", errors="replace").split())
             if mpl_title.search(content):
                 # MPL 2.0 defines these names without granting any secondary license here.
                 content = mpl_secondary.sub("", content, count=1)
-            if copyleft.search(negative_reference.sub("", content)):
-                sys.exit(f"Disallowed license: {module}@{version} ({path.relative_to(root)})")
             module_license = not parts or parts[0].lower() in collections
+            if allow_gpl3:
+                checked_content = gpl3_section13.sub("", content) if gpl3_license.search(content) else content
+                if agpl_license.search(negative_reference.sub("", checked_content)):
+                    sys.exit(f"Disallowed license: {module}@{version} ({rel_posix})")
+                if module_license and path.suffix.lower() != ".go" and (allowed.search(content) or gpl3_license.search(content)):
+                    approved = True
+                continue
+            if copyleft.search(negative_reference.sub("", content)):
+                sys.exit(f"Disallowed license: {module}@{version} ({rel_posix})")
             if module_license and path.suffix.lower() != ".go" and allowed.search(content):
                 approved = True
     if not approved:
