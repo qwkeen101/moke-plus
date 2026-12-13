@@ -10,6 +10,8 @@ import com.briqt.moke.R
 import com.briqt.moke.localized
 import com.briqt.moke.data.Host
 import com.briqt.moke.terminal.HostKeyChangePrompt
+import com.briqt.moke.terminal.ImageUploadProgress
+import com.briqt.moke.terminal.TerminalImages
 import com.briqt.moke.terminal.HostKeyPrompt
 import com.briqt.moke.terminal.KnownHosts
 import com.briqt.moke.terminal.MokeTransferService
@@ -58,6 +60,7 @@ import com.briqt.moke.net.RecoveryKind
 import com.briqt.moke.net.recovery
 import com.briqt.moke.net.describe
 import com.briqt.moke.net.refusalText
+import com.briqt.moke.net.connectFailureText
 import com.briqt.moke.terminal.FontCatalog
 import com.briqt.moke.terminal.FontInstallState
 import com.briqt.moke.terminal.FontRepository
@@ -1285,6 +1288,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     private fun routeOf(hostId: String): Route = resolveRoute(hostId, hostsState.value, networksState.value, keysState.value)
 
     fun closeSession(id: String) {
+        cancelImageUpload(id)
         sessions.get(id)?.let { tmuxSheets.invalidate(it.scopeKey) }
         sheetEndJobs.remove(id)?.cancel()
         sessions.close(id)
@@ -1497,6 +1501,88 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         ts.session.write(text)
     }
 
+    /** 把文本当作一次真正的粘贴送进终端（远端开了括号粘贴就按粘贴处理）；条件同 [sendToTerminal]。 */
+    fun pasteToTerminal(sessionId: String, text: String) {
+        val ts = sessions.get(sessionId) ?: return
+        if (text.isEmpty() || !ts.alive.value || !ts.dataReady.value || ts.tmuxState.value.targetChanged) return
+        ts.controller.view?.mokePrepareForUserInput()
+        val emulator = ts.session.emulator
+        if (emulator != null) emulator.paste(text) else ts.session.write(text)
+    }
+
+    /** 一个会话正在进行的图片上传；[cancelled] 由连接线程在两块数据之间读取。 */
+    private class ImageUpload(val cancelled: java.util.concurrent.atomic.AtomicBoolean) {
+        var job: Job? = null
+    }
+
+    // 只在主线程读写。
+    private val imageUploadJobs = mutableMapOf<String, ImageUpload>()
+    private val _imageUploads = MutableStateFlow<Map<String, ImageUploadProgress>>(emptyMap())
+    /** 每个会话正在进行的图片上传进度（每个会话至多一个）。 */
+    val imageUploads: StateFlow<Map<String, ImageUploadProgress>> = _imageUploads.asStateFlow()
+
+    /**
+     * 把图片传到会话所连的服务器（~/.cache/moke/images），成功后在主线程把可插入的路径文本交给 [insert]。
+     * 同一会话同时只跑一个；Telnet 没有 SFTP，直接提示。
+     */
+    fun uploadImages(sessionId: String, uris: List<android.net.Uri>, insert: (String) -> Unit) {
+        if (uris.isEmpty()) return
+        val ts = sessions.get(sessionId) ?: return
+        if (ts.host.isTelnet) {
+            _networkNotice.value = str(R.string.image_upload_telnet)
+            return
+        }
+        if (imageUploadJobs.containsKey(sessionId)) {
+            _networkNotice.value = str(R.string.image_upload_busy)
+            return
+        }
+        val app = getApplication<Application>()
+        val upload = ImageUpload(java.util.concurrent.atomic.AtomicBoolean(false))
+        imageUploadJobs[sessionId] = upload
+        _imageUploads.update { it + (sessionId to ImageUploadProgress(0, uris.size)) }
+        upload.job = viewModelScope.launch {
+            try {
+                val paths = withContext(Dispatchers.IO) {
+                    TerminalImages.upload(
+                        app, ts.host, ts.jumpHost, ts.network, uris,
+                        onProgress = { done, total ->
+                            if (!upload.cancelled.get()) _imageUploads.update { it + (sessionId to ImageUploadProgress(done, total)) }
+                        },
+                        // 阻塞的上传感知不到协程取消，所以把「协程已取消」也当作取消。
+                        cancelled = { upload.cancelled.get() || !isActive },
+                    )
+                }
+                if (!upload.cancelled.get()) insert(TerminalImages.insertable(paths))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: TerminalImages.TooLarge) {
+                _networkNotice.value = str(R.string.image_upload_too_large, com.briqt.moke.terminal.sftp.RemotePath.formatSize(e.limit))
+            } catch (e: Exception) {
+                if (!upload.cancelled.get()) _networkNotice.value = str(R.string.image_upload_failed, describeImageUploadFailure(e))
+            } finally {
+                if (imageUploadJobs[sessionId] === upload) imageUploadJobs.remove(sessionId)
+                // 取消时进度可能在 IO 线程上又被写回一次；只要这个会话没有新的上传，就清掉。
+                if (!imageUploadJobs.containsKey(sessionId)) _imageUploads.update { it - sessionId }
+            }
+        }
+    }
+
+    /** 取消会话的图片上传：不插入任何路径，写了一半的远端文件由上传方删掉。 */
+    fun cancelImageUpload(sessionId: String) {
+        val upload = imageUploadJobs.remove(sessionId) ?: return
+        upload.cancelled.set(true)
+        upload.job?.cancel()
+        _imageUploads.update { it - sessionId }
+    }
+
+    private fun describeImageUploadFailure(e: Exception): String {
+        val failed = e as? TerminalImages.UploadFailed
+        val cause = failed?.cause ?: e
+        val base = cause.connectFailureText(getApplication<Application>()).takeIf { it.isNotBlank() } ?: cause.javaClass.simpleName
+        val notice = failed?.notice
+        return if (notice.isNullOrBlank()) base else "$notice\n$base"
+    }
+
     private fun ensureTransferService() {
         val ctx = getApplication<Application>()
         runCatching {
@@ -1544,6 +1630,11 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     val terminalAlerts: StateFlow<Boolean> = settings.terminalAlerts
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     fun setTerminalAlerts(on: Boolean) = viewModelScope.launch { settings.setTerminalAlerts(on) }
+
+    /** 粘贴图片为路径（默认开启）。 */
+    val pasteImagesAsPath: StateFlow<Boolean> = settings.pasteImagesAsPath
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    fun setPasteImagesAsPath(on: Boolean) = viewModelScope.launch { settings.setPasteImagesAsPath(on) }
 
     fun setKeepScreenOn(on: Boolean) = viewModelScope.launch { settings.setKeepScreenOn(on) }
 

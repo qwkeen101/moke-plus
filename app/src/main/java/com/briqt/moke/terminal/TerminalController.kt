@@ -3,6 +3,7 @@ package com.briqt.moke.terminal
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -64,9 +65,20 @@ class TerminalController(
         }
     }
 
+    /**
+     * 剪贴板里是图片（或图片文件）时调用：返回 true 表示已接手（上传后再插入路径），
+     * 不再按文字粘贴；null 或返回 false 时照旧粘贴文字。
+     */
+    var onPasteImages: ((List<Uri>) -> Boolean)? = null
+
     override fun onPasteTextFromClipboard(session: TerminalSession?) {
         val emulator = session?.emulator ?: return
         val clip = clipboard.primaryClip ?: return
+        val handler = onPasteImages
+        if (handler != null) {
+            val images = runCatching { TerminalImages.clipImages(appContext, clip) }.getOrDefault(emptyList())
+            if (images.isNotEmpty() && handler(images)) return
+        }
         if (clip.itemCount > 0) {
             val text = clip.getItemAt(0).coerceToText(appContext)?.toString()
             if (!text.isNullOrEmpty()) {

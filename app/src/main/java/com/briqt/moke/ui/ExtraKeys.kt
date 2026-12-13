@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.LastPage
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.FirstPage
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.HorizontalSplit
@@ -58,6 +59,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -220,9 +222,10 @@ fun ExtraKeyIcon.labelRes(): Int = when (this) {
     ExtraKeyIcon.WINDOW -> R.string.extra_keys_icon_window
 }
 
-/** 动作键 id：文本段入口、展开全键盘面板。 */
+/** 动作键 id：文本段入口、展开全键盘面板、选图片上传（路径粘进终端）。 */
 const val ACTION_COMPOSER = "composer"
 const val ACTION_PANEL = "panel"
+const val ACTION_IMAGE = "image"
 
 /** 单字符符号字形集合（在键帽中略放大字号以保持清晰易辨）。 */
 internal const val SINGLE_GLYPH_CHARS = "↑↓←→↖↘⇞⇟⇥⎋⌫⌦⏎␣"
@@ -398,9 +401,11 @@ private fun KeyRow(
             val state = if (key is ExtraKey.Mod) mods.state(key.kind) else ModState.Off
             val isComposer = key is ExtraKey.Action && key.id == ACTION_COMPOSER
             val isPanel = key is ExtraKey.Action && key.id == ACTION_PANEL
+            val isImage = key is ExtraKey.Action && key.id == ACTION_IMAGE
             val defaultActionLabel = when {
                 isComposer -> stringResource(R.string.key_text)
                 isPanel -> stringResource(R.string.key_more)
+                isImage -> stringResource(R.string.key_image)
                 else -> ""
             }
             val label = when (key) {
@@ -415,6 +420,7 @@ private fun KeyRow(
                     key.label.isNotEmpty() -> null
                     isComposer -> Icons.Filled.EditNote
                     isPanel -> if (panelOpen) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp
+                    isImage -> Icons.Filled.Image
                     else -> null
                 }
             }
@@ -440,6 +446,7 @@ private fun KeyRow(
                     val secDefaultLabel = when (secondary.id) {
                         ACTION_COMPOSER -> stringResource(R.string.key_text)
                         ACTION_PANEL -> stringResource(R.string.key_more)
+                        ACTION_IMAGE -> stringResource(R.string.key_image)
                         else -> secondary.id
                     }
                     secLabel = secondary.label.ifEmpty { secDefaultLabel }
@@ -448,6 +455,7 @@ private fun KeyRow(
                         secondary.label.isNotEmpty() -> null
                         secondary.id == ACTION_COMPOSER -> Icons.Filled.EditNote
                         secondary.id == ACTION_PANEL -> if (panelOpen) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp
+                        secondary.id == ACTION_IMAGE -> Icons.Filled.Image
                         else -> null
                     }
                     secHint = if (secIcon != null) {
@@ -1017,6 +1025,9 @@ internal fun KeyCap(
 
 /**
  * 文本段输入（底部**内联**输入条）：在附加键行的位置就地展开，编辑整段文本后一次性发送——适合长命令 / 多行粘贴。
+ *
+ * [onPickImage] 非空时，发送按钮那一排左侧多一个图片按钮：选好的图片传到服务器，路径追加进草稿；
+ * [imageUploading] 为 true 时按钮转圈并禁用。
  */
 @Composable
 fun TextBlockComposer(
@@ -1025,6 +1036,8 @@ fun TextBlockComposer(
     onDismiss: () -> Unit,
     onSend: (text: String, appendEnter: Boolean) -> Unit,
     onKeyboardRequest: () -> Boolean = { true },
+    onPickImage: (() -> Unit)? = null,
+    imageUploading: Boolean = false,
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1079,6 +1092,19 @@ fun TextBlockComposer(
                     cursorBrush = SolidColor(MaterialTheme.extra.seal),
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (onPickImage != null) {
+                        IconButton(onClick = onPickImage, enabled = !imageUploading, modifier = Modifier.size(36.dp)) {
+                            if (imageUploading) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(
+                                    Icons.Filled.Image,
+                                    contentDescription = stringResource(R.string.image_insert),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.weight(1f))
                     FilledTonalButton(
                         onClick = { onSend(value, false) },

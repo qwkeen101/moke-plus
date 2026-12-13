@@ -646,4 +646,26 @@ class ExtraKeyLayoutTest {
         }
         return TrueTypeFontInfo(map, glyphOffsets)
     }
+    @Test
+    fun `图片动作键不在默认布局 换上后可编解码 也能挂为上滑`() {
+        assertTrue(ExtraKeyLayout.isActionId(ACTION_IMAGE))
+        assertTrue(ACTION_IMAGE in ExtraKeyLayout.actionIds)
+        val defaultIds = ExtraKeyConfig.DEFAULT.rows.flatten().mapNotNull { (it.primary as? ExtraKeySpec.Builtin)?.id }
+        assertFalse(ACTION_IMAGE in defaultIds)
+
+        // 用户把第二排的 ⇧TAB 换成「图片」，再给 ESC 挂上滑「图片」
+        val custom = ExtraKeyConfig.DEFAULT
+            .assignPrimary(1, 1, ExtraKeySpec.Builtin(ACTION_IMAGE))
+            .assignSecondary(0, 0, ExtraKeySpec.Builtin(ACTION_IMAGE))
+        val encoded = ExtraKeyLayout.encodeConfig(custom)
+        assertEquals(custom, ExtraKeyLayout.parseConfig(encoded))
+
+        val rows = ExtraKeyLayout.rows(encoded)
+        assertEquals(ACTION_IMAGE, (rows[1][1] as ExtraKey.Action).id)
+        assertEquals(ACTION_IMAGE, ((rows[0][0] as ExtraKey.Key).secondary as ExtraKeySecondary.TriggerAction).id)
+        assertEquals("IMG", ExtraKeyLayout.microLabel(ACTION_IMAGE))
+        // 默认键里只移走了 ⇧TAB，它会进「更多按键」面板；图片键本身不算被移走的默认键
+        assertEquals(listOf("btab"), ExtraKeyLayout.displacedDefaults(custom))
+    }
+
 }

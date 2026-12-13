@@ -5,7 +5,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.view.ViewTreeObserver
 import android.widget.Toast
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import com.briqt.moke.terminal.ImageUploadProgress
+import com.briqt.moke.terminal.TerminalImages
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.ui.text.style.TextOverflow
 import com.briqt.moke.terminal.TerminalLinks
@@ -63,6 +69,8 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -86,6 +94,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -166,6 +175,15 @@ fun TerminalScreen(
     onTmuxRefresh: () -> Unit,
     onTmuxNew: suspend (String) -> Boolean,
     onOpenFiles: () -> Unit,
+    /** 「粘贴图片为路径」：开启时在终端粘贴图片会先上传，再插入远端路径。 */
+    pasteImagesAsPath: Boolean = false,
+    /** 本会话正在进行的图片上传；null 表示没有。 */
+    imageUpload: ImageUploadProgress? = null,
+    /** 上传 [uris] 到服务器，成功后把可插入的路径文本交给 insert。 */
+    onUploadImages: (uris: List<Uri>, insert: (String) -> Unit) -> Unit = { _, _ -> },
+    /** 把文本当作一次粘贴送进终端（会话离线时丢弃）。 */
+    onPasteToTerminal: (String) -> Unit = {},
+    onCancelImageUpload: () -> Unit = {},
     onEndTmux: suspend (TmuxSelection) -> Boolean = { false },
     onRecover: (NetworkRecovery) -> Unit = { recovery ->
         when (recovery.kind) {
@@ -262,6 +280,48 @@ fun TerminalScreen(
 
     val controller = ts.controller
     val scope = rememberCoroutineScope()
+    val currentUploadImages by rememberUpdatedState(onUploadImages)
+    val currentPasteToTerminal by rememberUpdatedState(onPasteToTerminal)
+    // 粘贴图片：长按菜单「粘贴」与鼠标中键都经过 controller；Telnet 没有 SFTP，只提示，
+    // 也不把 content:// 链接当文字粘进去。设置关闭时不接手，粘贴照旧。
+    DisposableEffect(controller, pasteImagesAsPath) {
+        val handler: ((List<Uri>) -> Boolean)? = if (!pasteImagesAsPath) null else ({ uris ->
+            if (ts.host.isTelnet) {
+                Toast.makeText(context, R.string.image_upload_telnet, Toast.LENGTH_SHORT).show()
+            } else {
+                currentUploadImages(uris) { text -> currentPasteToTerminal(text) }
+            }
+            true
+        })
+        controller.onPasteImages = handler
+        onDispose { if (controller.onPasteImages === handler) controller.onPasteImages = null }
+    }
+    // 选图片上传：系统照片选择器（无需存储权限）。两个入口共用——「文本」输入里的图片按钮把路径追加到草稿，
+    // 附加键「图片」把路径粘进终端。去向存成可保存状态：选图期间 Activity 可能重建。
+    var pickIntoComposer by rememberSaveable(ts.id) { mutableStateOf(true) }
+    val pickImages = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(TerminalImages.PICK_LIMIT),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            if (pickIntoComposer) {
+                currentUploadImages(uris) { text -> composerText = TerminalImages.appendToDraft(composerText, text) }
+            } else {
+                currentUploadImages(uris) { text -> currentPasteToTerminal(text) }
+            }
+        }
+    }
+    val pickImage: (intoComposer: Boolean) -> Unit = { intoComposer ->
+        if (ts.host.isTelnet) {
+            Toast.makeText(context, R.string.image_upload_telnet, Toast.LENGTH_SHORT).show()
+        } else {
+            pickIntoComposer = intoComposer
+            pickImages.launch(
+                PickVisualMediaRequest.Builder()
+                    .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    .build(),
+            )
+        }
+    }
     // View 按会话 id 记忆：切换会话得到全新 View，attach 到既有 session 后滚屏/连接保留。
     val view = remember(ts.id) { TerminalView(context, null) }
     val imeFallback = remember(ts.id) { TerminalImeFallback() }
@@ -589,6 +649,14 @@ fun TerminalScreen(
                         onClick = { controller.scrollToBottom() },
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp),
                     )
+                    // 图片上传进度：浮在终端上，不改变终端行数（否则远端会收到 SIGWINCH 整屏重绘）。
+                    imageUpload?.let { progress ->
+                        ImageUploadChip(
+                            progress = progress,
+                            onCancel = onCancelImageUpload,
+                            modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 12.dp),
+                        )
+                    }
                     if (swipeMode != ScrollMode.SMART && zoomHintSp == null && !searchOpen && !panelOpen && !showComposer && tappedLink == null) {
                         TemporarySwipeHint(
                             mode = swipeMode,
@@ -615,6 +683,9 @@ fun TerminalScreen(
                             if (id == ACTION_COMPOSER) {
                                 panelOpen = false
                                 showComposer = true
+                            } else if (id == ACTION_IMAGE) {
+                                panelOpen = false
+                                pickImage(false)
                             }
                         },
                         onDismiss = { panelOpen = false },
@@ -718,6 +789,8 @@ fun TerminalScreen(
                     value = composerText,
                     onValueChange = { composerText = it },
                     onDismiss = { showComposer = false; controller.showKeyboard() },
+                    onPickImage = if (ts.host.isTelnet) null else ({ pickImage(true) }),
+                    imageUploading = imageUpload != null,
                     onSend = { text, appendEnter ->
                         composerText = ""      // 发送后清空草稿
                         showComposer = false
@@ -749,6 +822,10 @@ fun TerminalScreen(
                                 showComposer = true
                             }
                             ACTION_PANEL -> panelOpen = !panelOpen
+                            ACTION_IMAGE -> {
+                                panelOpen = false
+                                pickImage(false)
+                            }
                         }
                     },
                 )
@@ -1227,6 +1304,40 @@ private fun JumpToBottomButton(visible: Boolean, onClick: () -> Unit, modifier: 
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.padding(start = 6.dp),
                 )
+            }
+        }
+    }
+}
+
+/** 图片上传进度：「正在上传图片 1/2 · 取消」。显示的是正在传的那一张。 */
+@Composable
+private fun ImageUploadChip(progress: ImageUploadProgress, onCancel: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.92f),
+        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+        shape = MokeShapes.floating,
+        modifier = modifier,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = LocalContentColor.current,
+            )
+            Text(
+                stringResource(
+                    R.string.image_upload_progress,
+                    (progress.done + 1).coerceAtMost(progress.total),
+                    progress.total,
+                ),
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.inversePrimary)
             }
         }
     }

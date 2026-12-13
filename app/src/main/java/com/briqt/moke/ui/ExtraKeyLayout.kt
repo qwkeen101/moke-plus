@@ -621,7 +621,7 @@ object ExtraKeyLayout {
         "esc,ctrl,alt,up,home,end|tab,btab,left,down,right,cc"
 
     /** 面板与输入辅助动作 id（文案与默认图标由 UI 层本地化渲染）。 */
-    val actionIds: List<String> = listOf(ACTION_PANEL, ACTION_COMPOSER)
+    val actionIds: List<String> = listOf(ACTION_PANEL, ACTION_COMPOSER, ACTION_IMAGE)
 
     /** 选择列表的终端按键分组：标题资源 + 这一组的 id。 */
     val groups: List<Pair<Int, List<String>>> = listOf(
@@ -643,7 +643,7 @@ object ExtraKeyLayout {
 
     fun isModifierId(id: String): Boolean = id == "ctrl" || id == "alt" || id == "shift"
 
-    fun isActionId(id: String): Boolean = id == ACTION_PANEL || id == ACTION_COMPOSER
+    fun isActionId(id: String): Boolean = id == ACTION_PANEL || id == ACTION_COMPOSER || id == ACTION_IMAGE
 
     fun rows(stored: String?): List<List<ExtraKey>> = rows(parseConfig(stored))
 
@@ -1061,6 +1061,7 @@ object ExtraKeyLayout {
         "right" to "→",
         ACTION_PANEL to "↑",
         ACTION_COMPOSER to "TXT",
+        ACTION_IMAGE to "IMG",
     )
 
     private val byId: Map<String, ExtraKey> = buildMap {
@@ -1090,5 +1091,7 @@ object ExtraKeyLayout {
         put("altenter", macro("ALT⏎", "\u001b\r"))
         put(ACTION_PANEL, ExtraKey.Action(ACTION_PANEL))
         put(ACTION_COMPOSER, ExtraKey.Action(ACTION_COMPOSER))
+        // 不在默认布局里：用户在附加键设置里自己换上。
+        put(ACTION_IMAGE, ExtraKey.Action(ACTION_IMAGE))
     }
 }

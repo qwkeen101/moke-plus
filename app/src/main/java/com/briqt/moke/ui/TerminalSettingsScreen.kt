@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardAlt
@@ -70,9 +71,11 @@ fun TerminalSettingsScreen(
     confirmClose: Boolean,
     autoTrustNewHostKey: Boolean,
     terminalAlerts: Boolean,
+    pasteImagesAsPath: Boolean,
     extraKeysLayout: String,
     onOpenExtraKeys: () -> Unit,
     onTerminalAlerts: (Boolean) -> Unit,
+    onPasteImagesAsPath: (Boolean) -> Unit,
     onKeyboardMode: (KeyboardMode) -> Unit,
     onTmuxScrollSetup: (Boolean) -> Unit,
     onKeepScreenOn: (Boolean) -> Unit,
@@ -222,6 +225,13 @@ fun TerminalSettingsScreen(
                     title = stringResource(R.string.menu_tmux_scroll_setup),
                     checked = tmuxScrollSetup,
                     onCheckedChange = onTmuxScrollSetup,
+                )
+                SwitchRow(
+                    icon = Icons.Filled.Image,
+                    title = stringResource(R.string.settings_paste_images_as_path),
+                    subtitle = stringResource(R.string.settings_paste_images_as_path_desc),
+                    checked = pasteImagesAsPath,
+                    onCheckedChange = onPasteImagesAsPath,
                 )
             }
             SettingsGroup {

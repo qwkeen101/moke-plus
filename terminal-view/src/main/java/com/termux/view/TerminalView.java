@@ -3,8 +3,6 @@ package com.termux.view;
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Typeface;
@@ -1015,15 +1013,8 @@ public final class TerminalView extends View {
             if (button == MotionEvent.BUTTON_TERTIARY) {
                 mGestureRecognizer.cancel();
                 if (action != MotionEvent.ACTION_DOWN) return true;
-                ClipboardManager clipboardManager = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData clipData = clipboardManager.getPrimaryClip();
-                if (clipData != null && clipData.getItemCount() > 0) {
-                    CharSequence text = clipData.getItemAt(0).coerceToText(getContext());
-                    if (!TextUtils.isEmpty(text)) {
-                        mokePrepareForUserInput();
-                        mEmulator.paste(text.toString());
-                    }
-                }
+                // moke: same path as the selection menu's Paste, so pasted images are handled too.
+                if (mTermSession != null) mTermSession.onPasteTextFromClipboard();
                 return true;
             }
             if (mEmulator.isMouseTrackingActive()) {

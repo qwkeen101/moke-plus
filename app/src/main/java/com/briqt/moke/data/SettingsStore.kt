@@ -81,6 +81,8 @@ class SettingsStore internal constructor(
     // 首次连接一台新主机时，是否直接信任它的主机密钥（不弹确认）。
     private val autoTrustNewHostKeyKey = booleanPreferencesKey("auto_trust_new_host_key")
     private val terminalAlertsKey = booleanPreferencesKey("terminal_alerts")
+    // 在终端粘贴图片时先传到服务器，再插入远端路径（默认开启）。
+    private val pasteImagesAsPathKey = booleanPreferencesKey("paste_images_as_path")
     // 静默检查更新：上次检查时间戳 + 已知的最新版本 tag 与其发布页地址（用于跨启动保留"有更新"小圆点与跳转目标）。
     private val lastUpdateCheckKey = androidx.datastore.preferences.core.longPreferencesKey("last_update_check_at")
     private val latestSeenTagKey = stringPreferencesKey("latest_seen_tag")
@@ -452,6 +454,13 @@ class SettingsStore internal constructor(
         preferencesStore.edit { it[terminalAlertsKey] = on }
     }
 
+    /** 粘贴图片为路径：默认开启；关掉后粘贴行为和以前一样。 */
+    val pasteImagesAsPath: Flow<Boolean> = safeData.map { prefs -> prefs[pasteImagesAsPathKey] ?: true }
+
+    suspend fun setPasteImagesAsPath(on: Boolean) {
+        preferencesStore.edit { it[pasteImagesAsPathKey] = on }
+    }
+
     /** 记录一次静默检查的结果（[tag] 为空表示已是最新）。 */
     /**
      * 切换"包含预发布"时**一并清掉已记住的 tag 与检查节流**：否则关掉开关后，小圆点还会继续
@@ -515,7 +524,7 @@ class SettingsStore internal constructor(
         sessionGroupByKey, sessionSortByKey, extraKeysLayoutKey, themeModeKey, keyboardModeKey, filesSortKey)
     private val syncableBooleans = listOf(schemeFollowsThemeKey, cursorBlinkKey, extraKeysVisibleKey, dynamicColorKey,
         tmuxScrollSetupKey, confirmCloseKey, keepScreenOnKey, backgroundWakeLockKey, autoTrustNewHostKeyKey, terminalAlertsKey,
-        includePrereleaseKey, filesShowHiddenKey)
+        includePrereleaseKey, filesShowHiddenKey, pasteImagesAsPathKey)
     private val syncableFloats = listOf(fontSizeKey, lineSpacingKey, letterSpacingKey)
     private val syncableInts = listOf(fontSizeKeyInt, cursorStyleKey)
 

@@ -191,6 +191,14 @@ class SftpSession(
     private fun <T> mutateAfter(precheck: (SFTPClient) -> Unit, mutate: (SFTPClient) -> T): T =
         runMutationWithPrecheck(::client, { closed }, ::resetConnection, precheck, mutate)
 
+    /** 建好 [path] 及缺失的上级目录，再把它的权限设为 [mode]（如 0700）。可重复调用。 */
+    fun ensurePrivateDir(path: String, mode: Int) = withReconnect { s ->
+        s.mkdirs(path)
+        s.chmod(path, mode)
+    }
+
+    fun chmod(path: String, mode: Int) = withReconnect { it.chmod(path, mode) }
+
     fun mkdir(path: String) {
         val parent = if (path.startsWith("/")) RemotePath.parent(path) else "."
         mutateAfter({ it.lstat(parent) }) { it.mkdir(path) }

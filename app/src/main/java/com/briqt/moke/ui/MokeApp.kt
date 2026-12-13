@@ -155,6 +155,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     val backgroundWakeLock by vm.backgroundWakeLock.collectAsState()
     val autoTrustNewHostKey by vm.autoTrustNewHostKey.collectAsState()
     val terminalAlerts by vm.terminalAlerts.collectAsState()
+    val pasteImagesAsPath by vm.pasteImagesAsPath.collectAsState()
+    val imageUploads by vm.imageUploads.collectAsState()
     val hostKeyRequest by vm.hostKeyRequest.collectAsState()
     val hostKeyChange by vm.hostKeyChange.collectAsState()
     val sshAuthRequests by TailscaleSshAuth.pending.collectAsState()
@@ -697,6 +699,11 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         onTmuxNew = { name -> requestSession("session:${ts.id}", s) { vm.tmuxNew(ts, name) } },
                         onEndTmux = { vm.tmuxEndCurrent(ts, it) },
                         onOpenFiles = { openSessionFiles(ts.host, ts, ts.id, Screen.Terminal(ts.id)) },
+                        pasteImagesAsPath = pasteImagesAsPath,
+                        imageUpload = imageUploads[ts.id],
+                        onUploadImages = { uris, insert -> vm.uploadImages(ts.id, uris, insert) },
+                        onPasteToTerminal = { vm.pasteToTerminal(ts.id, it) },
+                        onCancelImageUpload = { vm.cancelImageUpload(ts.id) },
                     )
                     // One visit-scoped owner for automatic choice and explicit management. A query
                     // only updates tmuxState; it can never open another sheet or restore a dismissal.
@@ -821,6 +828,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             autoTrustNewHostKey = autoTrustNewHostKey,
             terminalAlerts = terminalAlerts,
             onTerminalAlerts = { vm.setTerminalAlerts(it) },
+            pasteImagesAsPath = pasteImagesAsPath,
+            onPasteImagesAsPath = { vm.setPasteImagesAsPath(it) },
             onKeyboardMode = { vm.setKeyboardMode(it) },
             onTmuxScrollSetup = { vm.setTmuxScrollSetup(it) },
             onKeepScreenOn = { vm.setKeepScreenOn(it) },

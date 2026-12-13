@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ShortText
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Height
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -117,6 +118,7 @@ private data class PreviewFeedback(
 private fun ExtraKeySpec.localizedDefaultLabel(compactSymbols: Boolean): String = when {
     this is ExtraKeySpec.Builtin && id == ACTION_PANEL -> stringResource(R.string.key_more)
     this is ExtraKeySpec.Builtin && id == ACTION_COMPOSER -> stringResource(R.string.key_text)
+    this is ExtraKeySpec.Builtin && id == ACTION_IMAGE -> stringResource(R.string.key_image)
     else -> defaultLabel(compactSymbols)
 }
 
@@ -130,6 +132,7 @@ private fun ExtraKeySpec.defaultActionIconOrNull(): ImageVector? = when {
     this !is ExtraKeySpec.Builtin -> null
     id == ACTION_PANEL -> Icons.Filled.KeyboardArrowUp
     id == ACTION_COMPOSER -> Icons.Filled.EditNote
+    id == ACTION_IMAGE -> Icons.Filled.Image
     else -> null
 }
 
@@ -406,6 +409,7 @@ private fun ExtraKeysLivePreview(config: ExtraKeyConfig) {
                 resources.getString(R.string.key_more)
             }
             ACTION_COMPOSER -> resources.getString(R.string.key_text)
+            ACTION_IMAGE -> resources.getString(R.string.key_image)
             else -> id
         }
         val text = if (secondary) resources.getString(R.string.extra_keys_preview_swipe, baseName) else baseName
@@ -1060,6 +1064,13 @@ private fun BuiltinKeyGridPicker(
                 label = stringResource(R.string.key_text),
                 selected = selectedId == ACTION_COMPOSER,
                 onClick = { onSelect(ACTION_COMPOSER) },
+                modifier = Modifier.weight(1f),
+            )
+            ActionPickerChip(
+                icon = Icons.Filled.Image,
+                label = stringResource(R.string.key_image),
+                selected = selectedId == ACTION_IMAGE,
+                onClick = { onSelect(ACTION_IMAGE) },
                 modifier = Modifier.weight(1f),
             )
         }

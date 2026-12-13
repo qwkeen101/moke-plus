@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Images pasted into a terminal or picked in the text composer -->
+    <string name="settings_paste_images_as_path">Paste images as paths</string>
+    <string name="settings_paste_images_as_path_desc">Pasting an image in the terminal uploads it to ~/.cache/moke/images on the server and inserts its path. Not available over Telnet.</string>
+    <string name="image_insert">Insert image</string>
+    <!-- Extra key that picks images and pastes their uploaded paths into the terminal -->
+    <string name="key_image">Image</string>
+    <string name="image_upload_progress">Uploading image %1$d/%2$d</string>
+    <string name="image_upload_failed">Image upload failed: %1$s</string>
+    <string name="image_upload_telnet">Telnet connections can\'t upload images.</string>
+    <string name="image_upload_too_large">The image is too large (over %1$s).</string>
+    <string name="image_upload_busy">An image is still uploading.</string>
+</resources>
