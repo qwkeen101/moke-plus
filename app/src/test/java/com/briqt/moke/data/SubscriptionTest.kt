@@ -133,4 +133,55 @@ class SubscriptionTest {
         assertEquals(withUsage, Subscription.fromJson(withUsage.toJson()))
         assertNull(Subscription.fromJson(sub.toJson()).usage)
     }
+
+    @Test fun `auto-update interval survives JSON, defaults to off and is clamped`() {
+        val on = sub.copy(autoUpdateHours = 6)
+        assertEquals(on, Subscription.fromJson(on.toJson()))
+        assertEquals(0, Subscription.fromJson(sub.toJson().apply { remove("autoUpdateHours") }).autoUpdateHours)
+        assertEquals(Subscription.MAX_AUTO_UPDATE_HOURS, Subscription.fromJson(sub.toJson().put("autoUpdateHours", 99_999)).autoUpdateHours)
+        assertEquals(0, Subscription.fromJson(sub.toJson().put("autoUpdateHours", -3)).autoUpdateHours)
+    }
+
+    @Test fun `auto-update is due only when on and the interval has passed`() {
+        val hour = 3_600_000L
+        val now = 1_800_000_000_000L
+        val daily = sub.copy(autoUpdateHours = 24, updatedAt = now - 23 * hour)
+        assertFalse(daily.autoUpdateDue(now))
+        assertTrue(daily.copy(updatedAt = now - 24 * hour).autoUpdateDue(now))
+        assertTrue(daily.copy(updatedAt = 0L).autoUpdateDue(now))
+        assertFalse(daily.copy(updatedAt = 0L, autoUpdateHours = 0).autoUpdateDue(now))
+        assertFalse(daily.copy(updatedAt = 0L, url = " ").autoUpdateDue(now))
+        // 手机时钟被调回过去：上次获取时间在未来，也算到点。
+        assertTrue(daily.copy(updatedAt = now + hour).autoUpdateDue(now))
+    }
+
+    @Test fun `a failed auto-update waits before retrying`() {
+        val now = 1_800_000_000_000L
+        val due = sub.copy(autoUpdateHours = 1, updatedAt = 0L)
+        val retry = Subscription.AUTO_UPDATE_RETRY_MS
+        assertFalse(due.autoUpdateDue(now, lastAttemptAt = now - retry + 1))
+        assertTrue(due.autoUpdateDue(now, lastAttemptAt = now - retry))
+        assertTrue(due.autoUpdateDue(now, lastAttemptAt = 0L))
+        // 尝试时间在未来（时钟被调回）不挡住更新。
+        assertTrue(due.autoUpdateDue(now, lastAttemptAt = now + 60_000L))
+    }
+
+    @Test fun `auto-update hours typed in the editor`() {
+        assertEquals(0, parseAutoUpdateHours(""))
+        assertEquals(0, parseAutoUpdateHours("  "))
+        assertEquals(0, parseAutoUpdateHours("0"))
+        assertEquals(6, parseAutoUpdateHours(" 6 "))
+        assertEquals(24, parseAutoUpdateHours("024"))
+        assertEquals(Subscription.MAX_AUTO_UPDATE_HOURS, parseAutoUpdateHours(Subscription.MAX_AUTO_UPDATE_HOURS.toString()))
+        assertNull(parseAutoUpdateHours((Subscription.MAX_AUTO_UPDATE_HOURS + 1).toString()))
+        assertNull(parseAutoUpdateHours("1.5"))
+        assertNull(parseAutoUpdateHours("-1"))
+        assertNull(parseAutoUpdateHours("abc"))
+        assertNull(parseAutoUpdateHours("99999999999"))
+    }
+
+    @Test fun `saving clamps the auto-update interval`() {
+        val saved = prepareSubscriptionEdit(emptyList(), sub.copy(autoUpdateHours = 10_000), editing = false)
+        assertEquals(Subscription.MAX_AUTO_UPDATE_HOURS, (saved as StoreResult.Saved<ListEdit<Subscription>>).value.saved.autoUpdateHours)
+    }
 }

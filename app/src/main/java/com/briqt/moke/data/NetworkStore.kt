@@ -113,8 +113,11 @@ class NetworkStore internal constructor(
         fetchedAt: Long,
         /** 这次获取时服务端给的流量与到期时间；没给就清掉旧的，免得显示过时的到期日。 */
         usage: SubscriptionUsage? = null,
+        /** 获取用的地址；获取期间订阅地址被改了就不合并（那是旧地址的内容），返回 [StoreFailure.CONFLICT]。null = 不检查。 */
+        expectedUrl: String? = null,
     ): StoreResult<SubscriptionMerge> = transact { txn ->
         val subscription = txn.subscriptions.firstOrNull { it.id == id } ?: return@transact StoreResult.Failed(StoreFailure.MISSING)
+        if (expectedUrl != null && subscription.url.trim() != expectedUrl.trim()) return@transact StoreResult.Failed(StoreFailure.CONFLICT)
         val merge = mergeSubscription(txn.networks, subscription, nodes)
         txn.networks = merge.items
         txn.subscriptions = txn.subscriptions.map { if (it.id == id) it.copy(updatedAt = fetchedAt, usage = usage) else it }

@@ -126,6 +126,8 @@ class MainActivity : ComponentActivity() {
         MokeSessionService.ensureRunning(this)
         // 从后台切回来时终端页并未重新进入组合，"进入会话即收起提醒"要在这里补上。
         TerminalAlerts.visibleSessionId?.let { TerminalAlerts.cancel(this, it) }
+        // 回到前台：到点的订阅在后台自动更新。
+        vm.checkSubscriptionAutoUpdates()
     }
 
     override fun onStop() {

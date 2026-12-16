@@ -149,6 +149,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     }.orEmpty()
     val networksState by vm.networksState.collectAsState()
     val subscriptionsState by vm.subscriptionsState.collectAsState()
+    val subscriptionAutoFailures by vm.subscriptionAutoFailures.collectAsState()
     val nodeLatency by vm.latency.collectAsState()
     val keys by vm.keys.collectAsState()
     val keysState by vm.keysState.collectAsState()
@@ -606,6 +607,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onTestLatency = vm::testSavedLatency,
             onAddSubscription = { screen = Screen.SubscriptionEdit(null) },
             onOpenSubscription = { sub -> screen = Screen.SubscriptionEdit(sub) },
+            subscriptionAutoFailures = subscriptionAutoFailures,
         )
 
         is Screen.SubscriptionEdit -> key(s.subscription?.id ?: "new-subscription") {
@@ -622,6 +624,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onClearLatency = vm::clearLatency,
                 onClose = { if (screen == s) returnTo(s.back) },
                 onRetry = vm::retryNetworkReads,
+                autoUpdateFailures = subscriptionAutoFailures,
             )
         }
 

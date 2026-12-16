@@ -27,6 +27,7 @@
     <string name="field_reality_public_key">Reality public key *</string>
     <string name="field_reality_short_id">Reality short ID</string>
     <string name="field_subscription_group">Default category</string>
+    <string name="field_subscription_auto_update">Auto-update interval (hours)</string>
     <string name="field_subscription_url">Subscription URL *</string>
     <string name="latency_ms">%1$d ms</string>
     <string name="latency_sort">Sort by latency</string>
@@ -122,6 +123,10 @@
     <string name="subscription_updated_at">Updated %1$s</string>
     <string name="subscription_url_hint">Fetched over this phone\'s own network. Base64, link lists, Clash YAML and sing-box JSON are supported.</string>
     <string name="subscription_url_invalid">Enter an http:// or https:// address.</string>
+    <string name="subscription_auto_update_hint">Checked when the app opens and regularly while it runs. Like Update, it refreshes only the nodes you saved. Leave empty or enter 0 to turn it off.</string>
+    <string name="subscription_auto_update_invalid">Enter whole hours from 0 to %1$d.</string>
+    <string name="subscription_auto_update_every">auto-updates every %1$d h</string>
+    <string name="subscription_auto_update_failed">Auto-update failed: %1$s</string>
     <string name="subscriptions_unreadable">Saved subscriptions can\'t be read.</string>
     <string name="net_err_invalid_config">The settings of “%1$s” are invalid. Open it on the Network page and check its fields.</string>
     <!-- 备用网络与订阅到期 -->

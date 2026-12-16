@@ -42,6 +42,7 @@ import com.briqt.moke.data.Subscription
 import com.briqt.moke.data.SubscriptionNode
 import com.briqt.moke.data.SubscriptionUsage
 import com.briqt.moke.data.subscriptionNodes
+import com.briqt.moke.data.autoUpdateDue
 import com.briqt.moke.data.Route
 import com.briqt.moke.data.SessionPersistence
 import com.briqt.moke.data.SettingsStore
@@ -839,6 +840,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             is StoreResult.Failed -> result
             is StoreResult.Saved -> {
                 refreshNetworksOnce()
+                // 刚打开自动更新、而上次获取已经很久了：现在就在后台更新一次。
+                checkSubscriptionAutoUpdates()
                 StoreResult.Saved(result.value.first)
             }
         }
@@ -852,13 +855,15 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         if (parsed is NodeParse.Failed) return SubscriptionUpdate(false, parsed.message)
         parsed as NodeParse.Ok
         val result = storeMutex.withLock {
-            networkStore.refreshSubscription(subscription.id, parsed.nodes, System.currentTimeMillis(), parsed.usage)
+            networkStore.refreshSubscription(subscription.id, parsed.nodes, System.currentTimeMillis(), parsed.usage,
+                expectedUrl = subscription.url)
         }
         return when (result) {
             is StoreResult.Failed -> SubscriptionUpdate(false, str(R.string.store_save_failed) + "\n" + str(storeFailureMessage(result.reason)))
             is StoreResult.Saved -> {
                 val ids = result.value.items.filter { it.subscriptionId == subscription.id }.map { it.id }.toSet()
                 _latency.update { it.filterKeys { key -> key !in ids } }
+                _subscriptionAutoFailures.update { it - subscription.id }
                 refreshNetworksOnce()
                 SubscriptionUpdate(true, str(R.string.subscription_updated, result.value.updated, result.value.stale))
             }
@@ -867,7 +872,63 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 删除订阅；它的节点保留为独立代理。 */
     suspend fun deleteSubscription(subscription: Subscription): StoreResult<Unit> =
-        storeMutex.withLock { networkStore.removeSubscription(subscription.id) }
+        storeMutex.withLock { networkStore.removeSubscription(subscription.id) }.also {
+            if (it is StoreResult.Saved) {
+                _subscriptionAutoFailures.update { m -> m - subscription.id }
+                autoUpdateAttempts.remove(subscription.id)
+            }
+        }
+
+    /** 自动更新失败的原因（按订阅 id）；手动或自动更新成功后清掉。只在内存里：重启 App 后照常重试。 */
+    private val _subscriptionAutoFailures = MutableStateFlow<Map<String, String>>(emptyMap())
+    val subscriptionAutoFailures: StateFlow<Map<String, String>> = _subscriptionAutoFailures.asStateFlow()
+
+    /** 每个订阅上次自动尝试的时间；失败后至少隔 [Subscription.AUTO_UPDATE_RETRY_MS] 再试。 */
+    private val autoUpdateAttempts = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val autoUpdateMutex = Mutex()
+
+    /**
+     * 检查到点的订阅，在后台逐个更新（同手动「更新」：只刷新已保存的节点，不新增）。
+     * App 回到前台时由 MainActivity 调用；App 开着时 init 里的循环也定时调用。
+     */
+    fun checkSubscriptionAutoUpdates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                runDueSubscriptionUpdates()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.w("moke", "Subscription auto-update failed", t)
+            }
+        }
+    }
+
+    private suspend fun runDueSubscriptionUpdates() {
+        // 同一时间只跑一轮；正在跑时再触发的直接跳过，到点的订阅由正在跑的这一轮（或下一轮）处理。
+        if (!autoUpdateMutex.tryLock()) return
+        try {
+            val state = subscriptionsState.first { it !is ListState.Loading }
+            val ids = (state as? ListState.Ready)?.items?.map { it.id } ?: return
+            for (id in ids) {
+                // 每个都重新取最新的：前一个更新期间，用户可能改了设置或手动更新过。
+                val s = (subscriptionsState.value as? ListState.Ready)?.items?.firstOrNull { it.id == id } ?: continue
+                val now = System.currentTimeMillis()
+                if (!s.autoUpdateDue(now, autoUpdateAttempts[id] ?: 0L)) continue
+                autoUpdateAttempts[id] = now
+                val failure = try {
+                    updateSubscription(s).takeUnless { it.ok }?.message
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    str(R.string.subscription_err_network)
+                }
+                // 失败什么都不改（节点保持原样），只记下原因给订阅卡片显示；下次检查时再试。
+                if (failure != null) _subscriptionAutoFailures.update { it + (id to failure) }
+            }
+        } finally {
+            autoUpdateMutex.unlock()
+        }
+    }
 
     private val latencyTester by lazy { NodeLatencyTester { networkManager.measureLatency(it) } }
     private val _latency = MutableStateFlow<Map<String, NodeLatency>>(emptyMap())
@@ -1817,9 +1878,19 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         launchStartupTask { AppUpdater.cleanupCachedApks(getApplication()) }
         collectExitDiagnostics()
         checkUpdateSilently()
+        // 订阅自动更新：启动时查一次，之后 App 开着就定时查（到点才真的联网）。
+        viewModelScope.launch {
+            while (isActive) {
+                checkSubscriptionAutoUpdates()
+                delay(SUBSCRIPTION_AUTO_CHECK_MS)
+            }
+        }
     }
 
 }
+
+/** App 开着时多久检查一次订阅是否该自动更新。 */
+private const val SUBSCRIPTION_AUTO_CHECK_MS = 10 * 60_000L
 
 private data class CachedUpdateSnapshot(
     val tag: String,

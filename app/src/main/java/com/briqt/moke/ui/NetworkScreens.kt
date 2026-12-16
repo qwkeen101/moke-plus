@@ -199,6 +199,8 @@ fun NetworksScreen(
     onTestLatency: (List<NetworkSummary>) -> Unit = {},
     onAddSubscription: () -> Unit = {},
     onOpenSubscription: (Subscription) -> Unit = {},
+    /** 自动更新失败的原因，按订阅 id。 */
+    subscriptionAutoFailures: Map<String, String> = emptyMap(),
 ) {
     DisposableEffect(Unit) { onWatch(true); onDispose { onWatch(false) } }
     var sortByLatency by rememberSaveable { mutableStateOf(false) }
@@ -260,7 +262,7 @@ fun NetworksScreen(
                             if (subscriptionList.isEmpty()) EmptyHint(stringResource(R.string.subscription_empty))
                             subscriptionList.forEach { s ->
                                 val owned = proxies.filter { it.subscriptionId == s.id }
-                                SubscriptionCard(s, owned.size, owned.count { it.stale }) { onOpenSubscription(s) }
+                                SubscriptionCard(s, owned.size, owned.count { it.stale }, subscriptionAutoFailures[s.id]) { onOpenSubscription(s) }
                             }
                         }
                     }
@@ -325,7 +327,7 @@ private fun NetworkCard(
 }
 
 @Composable
-private fun SubscriptionCard(s: Subscription, saved: Int, stale: Int, onClick: () -> Unit) {
+private fun SubscriptionCard(s: Subscription, saved: Int, stale: Int, autoFailure: String?, onClick: () -> Unit) {
     Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick), shape = MokeShapes.card,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -333,11 +335,16 @@ private fun SubscriptionCard(s: Subscription, saved: Int, stale: Int, onClick: (
                 Text(s.name, fontWeight = FontWeight.SemiBold)
                 val updated = if (s.updatedAt > 0) stringResource(R.string.subscription_updated_at, shortDateTime(s.updatedAt))
                     else stringResource(R.string.subscription_never_updated)
-                Text(stringResource(R.string.subscription_saved_nodes, saved) + " · " + updated,
+                val auto = if (s.autoUpdateHours > 0) " · " + stringResource(R.string.subscription_auto_update_every, s.autoUpdateHours) else ""
+                Text(stringResource(R.string.subscription_saved_nodes, saved) + " · " + updated + auto,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 s.usage?.let { usage ->
                     Text(subscriptionUsageText(usage), style = MaterialTheme.typography.bodySmall,
                         color = if (usage.expired(System.currentTimeMillis())) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                autoFailure?.let {
+                    Text(stringResource(R.string.subscription_auto_update_failed, it), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error)
                 }
                 if (stale > 0) MokeBadge(stringResource(R.string.subscription_stale_count, stale), MaterialTheme.colorScheme.error)
             }

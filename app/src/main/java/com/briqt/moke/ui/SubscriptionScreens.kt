@@ -48,6 +48,7 @@ import com.briqt.moke.data.StoreResult
 import com.briqt.moke.data.Subscription
 import com.briqt.moke.data.SubscriptionNode
 import com.briqt.moke.data.SubscriptionUsage
+import com.briqt.moke.data.parseAutoUpdateHours
 import com.briqt.moke.data.savedSubscriptionKeys
 import com.briqt.moke.net.NodeLatency
 import com.briqt.moke.net.SubscriptionFetcher
@@ -75,6 +76,7 @@ internal fun subscriptionNodeMatches(node: SubscriptionNode, query: String): Boo
  * 订阅：名称、地址、默认分类；「获取节点」后在下面勾选要保存的节点。
  * 只保存勾选的；已保存的节点在列表里显示为已勾选（不能取消——要去掉请删除那个代理）。
  * 已保存的订阅还可以「更新」：只刷新已保存的节点，订阅里消失的只做标记。
+ * 「自动更新间隔」到点后由 [MokeViewModel.checkSubscriptionAutoUpdates] 在后台做同样的更新。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -91,8 +93,10 @@ fun SubscriptionEditScreen(
     onClearLatency: (String) -> Unit,
     onClose: () -> Unit,
     onRetry: () -> Unit = {},
+    /** 自动更新失败的原因，按订阅 id（见 [MokeViewModel.subscriptionAutoFailures]）。 */
+    autoUpdateFailures: Map<String, String> = emptyMap(),
 ) {
-    val base = remember { initial ?: Subscription() }
+    val base = remember { initial ?: Subscription(autoUpdateHours = Subscription.DEFAULT_AUTO_UPDATE_HOURS) }
     val id = base.id
     val pickPrefix = "pick:$id:"
     DisposableEffect(id) { onDispose { onClearLatency(pickPrefix) } }
@@ -100,6 +104,7 @@ fun SubscriptionEditScreen(
     var name by remember(id) { mutableStateOf(base.name) }
     var url by remember(id) { mutableStateOf(base.url) }
     var defaultGroup by remember(id) { mutableStateOf(base.defaultGroup) }
+    var autoUpdate by remember(id) { mutableStateOf(base.autoUpdateHours.takeIf { it > 0 }?.toString().orEmpty()) }
     var fetched by remember(id) { mutableStateOf<List<SubscriptionNode>?>(null) }
     var fetchedUsage by remember(id) { mutableStateOf<SubscriptionUsage?>(null) }
     var skipped by remember(id) { mutableStateOf(0) }
@@ -115,7 +120,7 @@ fun SubscriptionEditScreen(
     var updateResult by remember(id) { mutableStateOf<MokeViewModel.SubscriptionUpdate?>(null) }
     var confirmDelete by remember(id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val targets = remember(id) { List(3) { EditorTarget() } }
+    val targets = remember(id) { List(4) { EditorTarget() } }
     val subscriptions = (subscriptionState as? ListState.Ready)?.items.orEmpty()
     val current = subscriptions.firstOrNull { it.id == id } ?: saved
     val nameError = when {
@@ -124,9 +129,13 @@ fun SubscriptionEditScreen(
         else -> null
     }
     val urlError = if (!SubscriptionFetcher.validUrl(url)) stringResource(R.string.subscription_url_invalid) else null
+    val autoUpdateHours = parseAutoUpdateHours(autoUpdate)
+    val autoUpdateError = if (autoUpdateHours == null)
+        stringResource(R.string.subscription_auto_update_invalid, Subscription.MAX_AUTO_UPDATE_HOURS) else null
     val owned = networks.filter { it.kind == NetworkKind.PROXY && it.subscriptionId == id }
     val savedKeys = remember(fetched, owned) { fetched?.let { savedSubscriptionKeys(networks, id, it) }.orEmpty() }
-    val fieldsChanged = listOf(name, url, defaultGroup) != listOf(base.name, base.url, base.defaultGroup)
+    val fieldsChanged = listOf(name, url, defaultGroup) != listOf(base.name, base.url, base.defaultGroup) ||
+        autoUpdateHours != base.autoUpdateHours
     val busy = submitting || fetching
 
     fun fetch() {
@@ -154,13 +163,13 @@ fun SubscriptionEditScreen(
         if (busy) return
         submitted = true
         if (subscriptionState !is ListState.Ready) { scope.launch { targets[2].reveal(false) }; return }
-        val first = listOf(nameError, urlError).indexOfFirst { it != null }
-        if (first >= 0) { scope.launch { targets[first].reveal() }; return }
+        val invalid = listOf(targets[0] to nameError, targets[1] to urlError, targets[3] to autoUpdateError).firstOrNull { it.second != null }
+        if (invalid != null) { scope.launch { invalid.first.reveal() }; return }
         val nodes = fetched
         val stored = current ?: base
         // 这次获取过就用这次的流量与到期时间（没给就是没有），没获取过保留原来的。
         val draft = stored.copy(name = name.trim(), url = url.trim(), defaultGroup = defaultGroup.trim(),
-            usage = if (nodes != null) fetchedUsage else stored.usage)
+            autoUpdateHours = autoUpdateHours ?: 0, usage = if (nodes != null) fetchedUsage else stored.usage)
         val add = selected - savedKeys
         submitting = true
         working = false
@@ -240,6 +249,10 @@ fun SubscriptionEditScreen(
                 modifier = Modifier.editorTarget(targets[1]))
             FormTextField(defaultGroup, { defaultGroup = it }, stringResource(R.string.field_subscription_group), hint = stringResource(R.string.subscription_group_hint),
                 enabled = !busy)
+            FormTextField(autoUpdate, { text -> autoUpdate = text.filter { it in '0'..'9' }.take(4) }, stringResource(R.string.field_subscription_auto_update),
+                error = autoUpdateError, submitted = submitted, hint = stringResource(R.string.subscription_auto_update_hint),
+                enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                modifier = Modifier.editorTarget(targets[3]))
 
             if (current != null) {
                 Surface(color = MaterialTheme.colorScheme.surface, shape = MokeShapes.card, modifier = Modifier.fillMaxWidth()) {
@@ -248,6 +261,9 @@ fun SubscriptionEditScreen(
                             else stringResource(R.string.subscription_never_updated)
                         Text(stringResource(R.string.subscription_saved_nodes, owned.size) + " · " + updated, fontWeight = FontWeight.SemiBold)
                         SubscriptionUsageRow(current)
+                        if (updateResult == null) autoUpdateFailures[current.id]?.let {
+                            InfoNote(stringResource(R.string.subscription_auto_update_failed, it), error = true)
+                        }
                         val stale = owned.count { it.stale }
                         if (stale > 0) InfoNote(stringResource(R.string.subscription_stale_note, stale), error = true)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

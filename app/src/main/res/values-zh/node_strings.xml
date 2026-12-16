@@ -27,6 +27,7 @@
     <string name="field_reality_public_key">Reality 公钥 *</string>
     <string name="field_reality_short_id">Reality Short ID</string>
     <string name="field_subscription_group">默认分类</string>
+    <string name="field_subscription_auto_update">自动更新间隔（小时）</string>
     <string name="field_subscription_url">订阅地址 *</string>
     <string name="latency_ms">%1$d ms</string>
     <string name="latency_sort">按延迟排序</string>
@@ -122,6 +123,10 @@
     <string name="subscription_updated_at">更新于 %1$s</string>
     <string name="subscription_url_hint">经手机自己的网络获取。支持 Base64、链接列表、Clash YAML 和 sing-box JSON。</string>
     <string name="subscription_url_invalid">请填 http:// 或 https:// 地址。</string>
+    <string name="subscription_auto_update_hint">打开 App 时和 App 运行期间定时检查，到时间就在后台更新；和「更新」一样只刷新已保存的节点。留空或填 0 表示不自动更新。</string>
+    <string name="subscription_auto_update_invalid">请填 0 到 %1$d 之间的整数。</string>
+    <string name="subscription_auto_update_every">每 %1$d 小时自动更新</string>
+    <string name="subscription_auto_update_failed">自动更新失败：%1$s</string>
     <string name="subscriptions_unreadable">读不出已保存的订阅。</string>
     <string name="net_err_invalid_config">「%1$s」的设置无效，请在「网络」页打开它检查各项。</string>
     <!-- 备用网络与订阅到期 -->

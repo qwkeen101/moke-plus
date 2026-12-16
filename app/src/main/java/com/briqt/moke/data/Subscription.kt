@@ -18,6 +18,8 @@ data class Subscription(
     val updatedAt: Long = 0L,
     /** 最近一次获取时服务端给的流量与到期时间；null = 没给。 */
     val usage: SubscriptionUsage? = null,
+    /** 每隔几小时自动更新一次（只刷新已保存的节点，同手动「更新」）；0 = 不自动更新。 */
+    val autoUpdateHours: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -25,9 +27,17 @@ data class Subscription(
         .put("url", url)
         .put("defaultGroup", defaultGroup)
         .put("updatedAt", updatedAt)
+        .put("autoUpdateHours", autoUpdateHours)
         .apply { usage?.let { put("usage", it.toJson()) } }
 
     companion object {
+        /** 自动更新间隔上限（小时）：30 天。 */
+        const val MAX_AUTO_UPDATE_HOURS = 720
+        /** 新建订阅默认每 24 小时自动更新；已有的订阅（旧数据没有这个字段）默认不自动更新。 */
+        const val DEFAULT_AUTO_UPDATE_HOURS = 24
+        /** 自动更新失败后，至少隔这么久再试（App 回到前台也不提前）。 */
+        const val AUTO_UPDATE_RETRY_MS = 15 * 60_000L
+
         fun fromJson(o: JSONObject) = Subscription(
             id = o.optString("id", UUID.randomUUID().toString()),
             name = o.optString("name"),
@@ -35,8 +45,32 @@ data class Subscription(
             defaultGroup = o.optString("defaultGroup"),
             updatedAt = o.optLong("updatedAt", 0L),
             usage = o.optJSONObject("usage")?.let(SubscriptionUsage::fromJson),
+            autoUpdateHours = o.optInt("autoUpdateHours", 0).coerceIn(0, MAX_AUTO_UPDATE_HOURS),
         )
     }
+}
+
+/**
+ * 自动更新到点了吗：开了自动更新，从没成功获取过或距上次成功获取已满 [Subscription.autoUpdateHours] 小时，
+ * 且距上次自动尝试（[lastAttemptAt]，0 = 没试过）至少 [retryMillis]。
+ * 手机时钟被调回过去（上次获取时间在未来）也算到点，免得一直不更新。
+ */
+internal fun Subscription.autoUpdateDue(
+    nowMillis: Long,
+    lastAttemptAt: Long = 0L,
+    retryMillis: Long = Subscription.AUTO_UPDATE_RETRY_MS,
+): Boolean {
+    if (autoUpdateHours <= 0 || url.isBlank()) return false
+    if (lastAttemptAt > 0 && nowMillis >= lastAttemptAt && nowMillis - lastAttemptAt < retryMillis) return false
+    return updatedAt <= 0 || nowMillis < updatedAt || nowMillis - updatedAt >= autoUpdateHours * 3_600_000L
+}
+
+/** 编辑页里填的自动更新间隔：留空或 0 = 不自动更新；1 到 [Subscription.MAX_AUTO_UPDATE_HOURS] 的整数小时；其余为 null（无效）。 */
+internal fun parseAutoUpdateHours(text: String): Int? {
+    val t = text.trim()
+    if (t.isEmpty()) return 0
+    if (t.length > 6 || !t.all { it in '0'..'9' }) return null
+    return t.toInt().takeIf { it in 0..Subscription.MAX_AUTO_UPDATE_HOURS }
 }
 
 /**
@@ -263,6 +297,7 @@ internal fun prepareSubscriptionEdit(
     if (current.any { it.id != entry.id && it.name.trim().equals(name, ignoreCase = true) }) {
         return StoreResult.Failed(StoreFailure.DUPLICATE_NAME)
     }
-    val saved = entry.copy(name = name, url = entry.url.trim(), defaultGroup = entry.defaultGroup.trim())
+    val saved = entry.copy(name = name, url = entry.url.trim(), defaultGroup = entry.defaultGroup.trim(),
+        autoUpdateHours = entry.autoUpdateHours.coerceIn(0, Subscription.MAX_AUTO_UPDATE_HOURS))
     return StoreResult.Saved(ListEdit(if (old == null) current + saved else current.map { if (it.id == saved.id) saved else it }, saved))
 }
