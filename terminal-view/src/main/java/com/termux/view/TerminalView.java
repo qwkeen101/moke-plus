@@ -61,6 +61,7 @@ public final class TerminalView extends View {
     public TerminalRenderer mRenderer;
 
     public TerminalViewClient mClient;
+    public Runnable onSelectionFrame;
 
     private TextSelectionCursorController mTextSelectionCursorController;
 
@@ -249,7 +250,7 @@ public final class TerminalView extends View {
 
             @Override public void onLongPress(MotionEvent event) {
                 cancelScrollMotion();
-                if (mGestureRecognizer.isInProgress() || mClient.onLongPress(event)) return;
+                if (mGestureRecognizer.isInProgress() || !isGridTouch(event) || mClient.onLongPress(event)) return;
                 if (!isSelectingText()) {
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     startTextSelectionMode(event);
@@ -555,6 +556,15 @@ public final class TerminalView extends View {
         return true;
     }
 
+    public long getBindingGeneration() { return mBindingGeneration; }
+
+    public boolean isGridTouch(MotionEvent event) {
+        if (mEmulator == null || mRenderer == null) return false;
+        int col = getCursorX(event.getX()), row = getCursorY(event.getY());
+        return event.getY() >= 0 && event.getY() < getHeight() && col >= 0 && col < mEmulator.mColumns
+            && row >= -mEmulator.getScreen().getActiveTranscriptRows() && row < mEmulator.mRows;
+    }
+
     /**
      * Get the zero indexed column and row of the terminal view for the
      * position of the event.
@@ -808,6 +818,7 @@ public final class TerminalView extends View {
     private void syncViewport() {
         TerminalBuffer screen = mEmulator.getScreen();
         if (mViewportBuffer != screen) {
+            mTapHighlightSpans = null;
             if (isSelectingText()) forceStopTextSelection();
             mViewportBuffer = screen;
             mViewport = mViewports.computeIfAbsent(screen, ignored -> new ScrollViewport());
@@ -820,6 +831,7 @@ public final class TerminalView extends View {
                 mViewport.restore(mapped[1] + mViewport.fraction(), false, screen.getHistoryShift(),
                     screen.getHistoryGeneration(), screen.getActiveTranscriptRows());
             }
+            mTapHighlightSpans = null;
             forceStopTextSelection();
         }
         long delta = mViewport.observe(screen.getHistoryShift(), screen.getHistoryGeneration(), screen.getActiveTranscriptRows());
@@ -831,6 +843,18 @@ public final class TerminalView extends View {
                 int[] selection = new int[4];
                 mTextSelectionCursorController.getSelectors(selection);
                 if (selection[0] < -screen.getActiveTranscriptRows()) forceStopTextSelection();
+            }
+        } else if (mTapHighlightSpans != null) {
+            if (delta == Long.MIN_VALUE || delta > Integer.MAX_VALUE) {
+                mTapHighlightSpans = null;
+            } else if (delta > 0) {
+                int shift = (int) delta;
+                for (int i = 0; i + 2 < mTapHighlightSpans.length; i += 3) {
+                    mTapHighlightSpans[i] -= shift;
+                }
+                if (mTapHighlightSpans[0] < -screen.getActiveTranscriptRows()) {
+                    mTapHighlightSpans = null;
+                }
             }
         }
         mTopRow = mViewport.topRow();
@@ -1013,7 +1037,6 @@ public final class TerminalView extends View {
             if (button == MotionEvent.BUTTON_TERTIARY) {
                 mGestureRecognizer.cancel();
                 if (action != MotionEvent.ACTION_DOWN) return true;
-                // moke: same path as the selection menu's Paste, so pasted images are handled too.
                 if (mTermSession != null) mTermSession.onPasteTextFromClipboard();
                 return true;
             }
@@ -1031,14 +1054,17 @@ public final class TerminalView extends View {
         return true;
     }
 
+    private boolean mSelectionBackDown;
+
     @Override
     public boolean onKeyPreIme(int keyCode, KeyEvent event) {
         if (TERMINAL_VIEW_KEY_LOGGING_ENABLED)
             mClient.logInfo(LOG_TAG, "onKeyPreIme(keyCode=" + keyCode + ", event=" + event + ")");
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             cancelRequestAutoFill();
-            if (isSelectingText()) {
-                stopTextSelectionMode();
+            if (isSelectingText() || (mSelectionBackDown && event.getAction() == KeyEvent.ACTION_UP)) {
+                mSelectionBackDown = event.getAction() == KeyEvent.ACTION_DOWN;
+                dismissTextSelectionMode();
                 return true;
             } else if (mClient.shouldBackButtonBeMappedToEscape()) {
                 // Intercept back button to treat it as escape:
@@ -1453,14 +1479,21 @@ public final class TerminalView extends View {
         } else {
             checkInputContext();
             syncViewport();
+            if (onSelectionFrame != null) onSelectionFrame.run();
             // Render and hit-test with the same fractional viewport, only for local history.
             int[] sel = mDefaultSelectors;
+            int[] selSpans = null;
             if (mTextSelectionCursorController != null) {
+                mTextSelectionCursorController.validateContent();
                 mTextSelectionCursorController.getSelectors(sel);
+                selSpans = mTextSelectionCursorController.getSelectionSpans();
+            }
+            if (selSpans == null && !isSelectingText()) {
+                selSpans = mTapHighlightSpans;
             }
 
             mRenderer.render(mEmulator, canvas, mTopRow, (float) mViewport.fraction(),
-                sel[0], sel[1], sel[2], sel[3], mMokeSearchHighlight);
+                sel[0], sel[1], sel[2], sel[3], selSpans, mMokeSearchHighlight);
 
             // render the text selection handles
             renderTextSelection();
@@ -1829,6 +1862,44 @@ public final class TerminalView extends View {
         }
     }
 
+    private int[] mTapHighlightSpans;
+
+    public void setTapHighlightSpans(@Nullable int[] rowSpans) {
+        int[] next = rowSpans != null && rowSpans.length >= 3 && rowSpans.length % 3 == 0
+            ? rowSpans.clone()
+            : null;
+        if (!java.util.Arrays.equals(mTapHighlightSpans, next)) {
+            mTapHighlightSpans = next;
+            invalidate();
+        }
+    }
+
+    @Nullable
+    public int[] getTapHighlightSpans() {
+        return !isSelectingText() && mTapHighlightSpans != null ? mTapHighlightSpans.clone() : null;
+    }
+
+    public void validateSelectionContent() {
+        if (mTextSelectionCursorController != null) {
+            mTextSelectionCursorController.validateContent();
+        }
+    }
+
+    @Nullable
+    public int[] getSelectionSpans() {
+        return isSelectingText() && mTextSelectionCursorController != null
+            ? mTextSelectionCursorController.getSelectionSpans()
+            : null;
+    }
+
+    public void updateEntitySelection(int firstRow, int firstCol, int lastRow, int lastCol,
+                                      @Nullable int[] rowSpans, @Nullable String entityText) {
+        if (isSelectingText() && mTextSelectionCursorController != null) {
+            mTextSelectionCursorController.updateEntitySelection(
+                firstRow, firstCol, lastRow, lastCol, rowSpans, entityText);
+        }
+    }
+
     /** Get the currently selected text if selecting. */
     public String getSelectedText() {
         if (isSelectingText() && mTextSelectionCursorController != null)
@@ -1861,6 +1932,7 @@ public final class TerminalView extends View {
             return;
         }
 
+        mTapHighlightSpans = null;
         cancelScrollMotion();
         mGestureRecognizer.claimSelection();
         syncViewport();
@@ -1885,8 +1957,12 @@ public final class TerminalView extends View {
     }
 
     private void forceStopTextSelection() {
+        boolean hadTap = mTapHighlightSpans != null;
+        mTapHighlightSpans = null;
         if (mTextSelectionCursorController != null && mTextSelectionCursorController.hide(true)) {
             mClient.copyModeChanged(false);
+            invalidate();
+        } else if (hadTap) {
             invalidate();
         }
     }

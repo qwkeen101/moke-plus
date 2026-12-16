@@ -1,5 +1,6 @@
 package com.briqt.moke.terminal
 
+import com.briqt.moke.data.summary
 import android.app.Application
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
@@ -25,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -84,7 +86,7 @@ class SessionTmuxTrackerTest {
         try {
             assertTrue(hosts.updateAll { listOf(host) })
             settings.setTmuxScrollSetup(false)
-            val session = manager.open(host, rememberEpoch = manager.nextTmuxChoice(host.id), ephemeral = true)
+            val session = manager.open(host.summary(), rememberEpoch = manager.nextTmuxChoice(host.id), ephemeral = true)
             try {
                 session.tmuxState.value = observed(session.scopeKey, 100)
                 withTimeout(5_000) {
@@ -103,6 +105,46 @@ class SessionTmuxTrackerTest {
                 }
             } finally {
                 manager.close(session.id)
+                shadowOf(app.mainLooper).idle()
+            }
+        } finally {
+            io.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ssh fallback for a mosh host keeps the saved route and carries over to the next session`(): Unit = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val dir = Files.createTempDirectory("session-store").toFile()
+        val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        fun preferences(name: String) = PreferenceDataStoreFactory.create(scope = io) { dir.resolve("$name.preferences_pb") }
+        val hosts = HostStore(preferences("hosts"), { it }, { it })
+        val manager = SessionManager(app, hosts, NetworkStore(preferences("networks"), { it }, { it }),
+            KeyStore(preferences("keys"), { it }, { it }), SettingsStore(dir, preferences("settings")), Mutex())
+        val host = Host(id = "host", host = "host.example", useMosh = true)
+        try {
+            assertTrue(hosts.updateAll { listOf(host) })
+            val mosh = manager.open(host.summary(), ephemeral = true)
+            val ssh = manager.open(host.summary(), ephemeral = true, sshInsteadOfMosh = true)
+            val next = manager.openTmux(ssh, TmuxSessionRef(TmuxServerId(42, 1, "/tmp/tmux-1/default", "01234567-89ab-cdef-0123-456789abcdef", 1, 1, 1), "\$1", 1, "work"))
+            try {
+                assertTrue(mosh.transport is MoshTransport && mosh.usesMosh)
+                assertTrue(ssh.transport is SshTransport && !ssh.usesMosh && ssh.sshInsteadOfMosh)
+                assertEquals("SSH", ssh.protocol)
+                assertEquals("mosh", mosh.protocol)
+                // Authentication and tmux identity bind to the saved settings, which still say mosh.
+                assertTrue(ssh.host.useMosh)
+                assertTrue(manager.routeMatches(ssh, manager.storedRouteOf(host.id)))
+                assertTrue(next.transport is SshTransport && next.sshInsteadOfMosh)
+                assertTrue(manager.keepsSshFallback(ssh, manager.storedRouteOf(host.id)))
+                assertFalse(manager.keepsSshFallback(mosh, manager.storedRouteOf(host.id)))
+                // Once the host points elsewhere, a copy uses the host setting (mosh) again.
+                assertTrue(hosts.updateAll { listOf(host.copy(host = "other.example")) })
+                withTimeout(5_000) { while (manager.keepsSshFallback(ssh, manager.storedRouteOf(host.id))) delay(10) }
+                assertFalse(manager.routeMatches(ssh, manager.storedRouteOf(host.id)))
+            } finally {
+                listOf(mosh, ssh, next).forEach { manager.close(it.id) }
                 shadowOf(app.mainLooper).idle()
             }
         } finally {

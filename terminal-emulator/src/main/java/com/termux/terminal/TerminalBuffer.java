@@ -76,31 +76,43 @@ public final class TerminalBuffer {
     public String getSelectedText(int selX1, int selY1, int selX2, int selY2, boolean joinBackLines, boolean joinFullLines) {
         final StringBuilder builder = new StringBuilder();
         final int columns = mColumns;
+        if (columns <= 0 || mScreenRows <= 0) return "";
 
         if (selY1 < -getActiveTranscriptRows()) selY1 = -getActiveTranscriptRows();
         if (selY2 >= mScreenRows) selY2 = mScreenRows - 1;
+        if (selY1 > selY2) return "";
 
         for (int row = selY1; row <= selY2; row++) {
+            TerminalRow lineObject = mLines[externalToInternalRow(row)];
+            boolean rowLineWrap = getLineWrap(row);
+            int effectiveColumns = (rowLineWrap && lineObject.mWideCharSkippedLastCol)
+                ? Math.max(0, columns - 1)
+                : columns;
             int x1 = (row == selY1) ? selX1 : 0;
+            if (x1 < 0) x1 = 0;
+            else if (x1 > effectiveColumns) x1 = effectiveColumns;
             int x2;
             if (row == selY2) {
-                x2 = selX2 + 1;
-                if (x2 > columns) x2 = columns;
+                x2 = (selX2 < 0) ? 0 : (selX2 >= effectiveColumns ? effectiveColumns : selX2 + 1);
             } else {
-                x2 = columns;
+                x2 = effectiveColumns;
             }
-            TerminalRow lineObject = mLines[externalToInternalRow(row)];
-            int x1Index = lineObject.findStartOfColumn(x1);
-            int x2Index = (x2 < mColumns) ? lineObject.findStartOfColumn(x2) : lineObject.getSpaceUsed();
-            if (x2Index == x1Index) {
-                // Selected the start of a wide character.
-                x2Index = lineObject.findStartOfColumn(x2 + 1);
+            int x1Index;
+            int x2Index;
+            if (x1 < x2) {
+                x1Index = lineObject.findStartOfColumn(x1);
+                x2Index = (x2 < columns) ? lineObject.findStartOfColumn(x2) : lineObject.getSpaceUsed();
+                if (x2 < effectiveColumns && x2Index == lineObject.findStartOfColumn(x2 - 1)) {
+                    // Inclusive end column landed on the first half of a wide character.
+                    x2Index = lineObject.findStartOfColumn(x2 + 1);
+                }
+            } else {
+                x1Index = x2Index = 0;
             }
             char[] line = lineObject.mText;
             int lastPrintingCharIndex = -1;
             int i;
-            boolean rowLineWrap = getLineWrap(row);
-            if (rowLineWrap && x2 == columns) {
+            if (rowLineWrap && x1 < x2 && x2 == effectiveColumns) {
                 // If the line was wrapped, we shouldn't lose trailing space:
                 lastPrintingCharIndex = x2Index - 1;
             } else {
@@ -114,30 +126,58 @@ public final class TerminalBuffer {
             if (lastPrintingCharIndex != -1 && len > 0)
                 builder.append(line, x1Index, len);
 
-            boolean lineFillsWidth = lastPrintingCharIndex == x2Index - 1;
+            boolean lineFillsWidth = x1 < x2 && x2 == effectiveColumns && lastPrintingCharIndex == x2Index - 1;
             if ((!joinBackLines || !rowLineWrap) && (!joinFullLines || !lineFillsWidth)
                 && row < selY2 && row < mScreenRows - 1) builder.append('\n');
         }
         return builder.toString();
     }
 
+    private boolean rowJoinsNextForWordLookup(int row) {
+        if (mColumns <= 0 || row < -getActiveTranscriptRows() || row >= mScreenRows - 1) return false;
+        if (getLineWrap(row)) return true;
+        TerminalRow r = mLines[externalToInternalRow(row)];
+        if (r == null) return false;
+        int used = r.getSpaceUsed();
+        return used > 0 && r.mText[used - 1] != ' ';
+    }
+
     public String getWordAtLocation(int x, int y) {
+        final int minRow = -getActiveTranscriptRows();
+        if (x < 0 || x >= mColumns || y < minRow || y >= mScreenRows) return "";
+        TerminalRow targetRow = mLines[externalToInternalRow(y)];
+        if (targetRow == null) return "";
+        int targetEffectiveCols = (getLineWrap(y) && targetRow.mWideCharSkippedLastCol)
+            ? Math.max(0, mColumns - 1)
+            : mColumns;
+        if (x >= targetEffectiveCols) return "";
+
         // Set y1 and y2 to the lines where the wrapped line starts and ends.
         // I.e. if a line that is wrapped to 3 lines starts at line 4, and this
         // is called with y=5, then y1 would be set to 4 and y2 would be set to 6.
         int y1 = y;
         int y2 = y;
-        while (y1 > 0 && !getSelectedText(0, y1 - 1, mColumns, y, true, true).contains("\n")) {
+        while (y1 > minRow && rowJoinsNextForWordLookup(y1 - 1)) {
             y1--;
         }
-        while (y2 < mScreenRows && !getSelectedText(0, y, mColumns, y2 + 1, true, true).contains("\n")) {
+        while (y2 + 1 < mScreenRows && rowJoinsNextForWordLookup(y2)) {
             y2++;
         }
 
         // Get the text for the whole wrapped line
         String text = getSelectedText(0, y1, mColumns, y2, true, true);
-        // The index of x in text
-        int textOffset = (y - y1) * mColumns + x;
+        // Compute exact UTF-16 offset of column x on row y within text
+        int textOffset = 0;
+        for (int r = y1; r < y; r++) {
+            TerminalRow rLine = mLines[externalToInternalRow(r)];
+            int rEffectiveCols = (getLineWrap(r) && rLine.mWideCharSkippedLastCol)
+                ? Math.max(0, mColumns - 1)
+                : mColumns;
+            textOffset += (rEffectiveCols < mColumns)
+                ? rLine.findStartOfColumn(rEffectiveCols)
+                : rLine.getSpaceUsed();
+        }
+        textOffset += targetRow.findStartOfColumn(x);
 
         if (textOffset >= text.length()) {
           // The click was to the right of the last word on the line, so
@@ -214,6 +254,115 @@ public final class TerminalBuffer {
         TerminalRow r = mLines[externalToInternalRow(row)];
         r.mLineWrap = false;
         r.mWideCharSkippedLastCol = false;
+    }
+
+    public void setMarginWrap(int row, int leftMargin, int rightMargin, boolean skippedLastCol) {
+        TerminalRow r = allocateFullLineIfNecessary(externalToInternalRow(row));
+        r.mMarginWrapLeftCol = leftMargin;
+        r.mMarginWrapRightCol = rightMargin;
+        r.mMarginWrapSkippedLastCol = skippedLastCol;
+    }
+
+    public void clearMarginWrap(int row) {
+        TerminalRow r = mLines[externalToInternalRow(row)];
+        if (r != null) {
+            r.mMarginWrapLeftCol = -1;
+            r.mMarginWrapRightCol = -1;
+            r.mMarginWrapSkippedLastCol = false;
+        }
+    }
+
+    public void clearAllMarginWraps() {
+        for (TerminalRow r : mLines) {
+            if (r != null) {
+                r.mMarginWrapLeftCol = -1;
+                r.mMarginWrapRightCol = -1;
+                r.mMarginWrapSkippedLastCol = false;
+            }
+        }
+    }
+
+    public boolean hasMarginWrap(int row, int leftMargin, int rightMargin) {
+        if (rightMargin <= leftMargin || rightMargin <= 0) return false;
+        TerminalRow r = mLines[externalToInternalRow(row)];
+        return r != null && r.mMarginWrapLeftCol == leftMargin && r.mMarginWrapRightCol == rightMargin;
+    }
+
+    /**
+     * Copies a horizontal-margin column slice {@code [leftMargin, rightMargin)} vertically from
+     * {@code sy..sy+h-1} to {@code dy..dy+h-1} in overlap-safe row order, preserving intra-region
+     * horizontal-margin autowrap flags that {@link TerminalRow#setChar} would otherwise clear.
+     */
+    public void copyMarginRegion(int leftMargin, int rightMargin, int sy, int h, int dy) {
+        if (h <= 0 || leftMargin >= rightMargin) return;
+        if (leftMargin < 0 || rightMargin > mColumns || sy < 0 || sy + h > mScreenRows || dy < 0 || dy + h > mScreenRows) {
+            throw new IllegalArgumentException();
+        }
+        if (sy == dy) return;
+        boolean copyingUp = sy > dy;
+        for (int i = 0; i < h; i++) {
+            int offset = copyingUp ? i : (h - 1 - i);
+            int srcRow = sy + offset;
+            int dstRow = dy + offset;
+            TerminalRow source = allocateFullLineIfNecessary(externalToInternalRow(srcRow));
+            boolean wrapped = hasMarginWrap(srcRow, leftMargin, rightMargin);
+            boolean skipped = wrapped && source.mMarginWrapSkippedLastCol;
+            TerminalRow dest = allocateFullLineIfNecessary(externalToInternalRow(dstRow));
+            if (dest.mLineWrap) {
+                int destWrapBoundary = (mColumns >= 2 && dest.mWideCharSkippedLastCol) ? (mColumns - 2) : (mColumns - 1);
+                int actualDestStart = (leftMargin > 0 && dest.wideDisplayCharacterStartingAt(leftMargin - 1))
+                    ? (leftMargin - 1)
+                    : leftMargin;
+                int actualDestEnd = (rightMargin < mColumns && rightMargin > 0 && dest.wideDisplayCharacterStartingAt(rightMargin - 1))
+                    ? (rightMargin + 1)
+                    : rightMargin;
+                if ((actualDestStart <= destWrapBoundary && destWrapBoundary < actualDestEnd) || actualDestEnd == mColumns) {
+                    clearLineWrap(dstRow);
+                }
+            }
+            dest.copyInterval(source, leftMargin, rightMargin, leftMargin);
+            if (wrapped) {
+                dest.mMarginWrapLeftCol = leftMargin;
+                dest.mMarginWrapRightCol = rightMargin;
+                dest.mMarginWrapSkippedLastCol = skipped;
+            } else {
+                dest.mMarginWrapLeftCol = -1;
+                dest.mMarginWrapRightCol = -1;
+                dest.mMarginWrapSkippedLastCol = false;
+            }
+        }
+    }
+
+    public void eraseOrFillRowRange(
+        int row,
+        int colStart,
+        int colEnd,
+        int fillCodePoint,
+        long fillStyle,
+        boolean selective,
+        boolean keepVisualAttributes
+    ) {
+        if (row < 0 || row >= mScreenRows || mColumns <= 0) return;
+        TerminalRow r = allocateFullLineIfNecessary(externalToInternalRow(row));
+        int flags = r.eraseOrFillRange(colStart, colEnd, fillCodePoint, fillStyle, selective, keepVisualAttributes);
+        if ((flags & TerminalRow.ERASE_BREAK_PHYSICAL_WRAP) != 0) {
+            clearLineWrap(row);
+        }
+    }
+
+    public boolean hasWideCharSkippedLastCol(int row) {
+        TerminalRow r = mLines[externalToInternalRow(row)];
+        return r != null && r.mLineWrap && r.mWideCharSkippedLastCol;
+    }
+
+    public boolean isColSingleBlank(int row, int col) {
+        TerminalRow r = mLines[externalToInternalRow(row)];
+        return r == null ? (col >= 0 && col < mColumns) : r.isColSingleBlank(col);
+    }
+
+    public boolean isLastColSingleBlank(int row) {
+        TerminalRow r = mLines[externalToInternalRow(row)];
+        return r == null || r.isLastColSingleBlank();
     }
 
     /** Resize, mapping the {column, row} cursor through any reflow. */
@@ -464,6 +613,21 @@ public final class TerminalBuffer {
         }
     }
 
+    /** Full-width vertical row move preserving intra-block line-wrap metadata and per-column styles. */
+    public void moveRows(int sy, int h, int dy) {
+        if (h < 0 || sy < 0 || sy + h > mScreenRows || dy < 0 || dy + h > mScreenRows) {
+            throw new IllegalArgumentException(
+                "Illegal arguments! moveRows(" + sy + ", " + h + ", " + dy + ", " + mScreenRows + ")");
+        }
+        if (h == 0 || sy == dy) return;
+        boolean copyingUp = sy > dy;
+        for (int y = 0; y < h; y++) {
+            int y2 = copyingUp ? y : (h - (y + 1));
+            TerminalRow sourceRow = allocateFullLineIfNecessary(externalToInternalRow(sy + y2));
+            allocateFullLineIfNecessary(externalToInternalRow(dy + y2)).copyFrom(sourceRow);
+        }
+    }
+
     /**
      * Block set characters. All characters must be within the bounds of the screen, or else and
      * InvalidParemeterException will be thrown. Typically this is called with a "val" argument of 32 to clear a block
@@ -474,11 +638,9 @@ public final class TerminalBuffer {
             throw new IllegalArgumentException(
                 "Illegal arguments! blockSet(" + sx + ", " + sy + ", " + w + ", " + h + ", " + val + ", " + mColumns + ", " + mScreenRows + ")");
         }
-        boolean clearsToRightEdge = (sx + w == mColumns) && (val == ' ');
+        if (w <= 0 || h <= 0) return;
         for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++)
-                setChar(sx + x, sy + y, val, style);
-            if (clearsToRightEdge) clearLineWrap(sy + y);
+            eraseOrFillRowRange(sy + y, sx, sx + w, val, style, false, false);
         }
     }
 

@@ -5,7 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.net.NetworkManager
 import com.briqt.moke.net.NetworkSocket
 import java.io.File
@@ -52,7 +52,7 @@ object AppUpdater {
     /** 构造更新检查/下载用 OkHttpClient；传入代理时域名不查本机 DNS，全部交给代理节点解析。 */
     internal fun httpClient(
         networks: NetworkManager?,
-        proxy: NetworkEntry?,
+        proxy: NetworkSummary?,
         readTimeoutSec: Long = 30L,
         allowRedirects: Boolean = true,
     ): OkHttpClient {
@@ -77,7 +77,7 @@ object AppUpdater {
             listOf(InetAddress.getByAddress(hostname, PLACEHOLDER_IPV4))
     }
 
-    private class RemoteDnsNetworkSocket(manager: NetworkManager, network: NetworkEntry) : NetworkSocket(manager, network) {
+    private class RemoteDnsNetworkSocket(manager: NetworkManager, network: NetworkSummary) : NetworkSocket(manager, network, {}) {
         override fun connect(endpoint: SocketAddress, timeout: Int) {
             val target = endpoint as? InetSocketAddress
             val remapped = if (target != null) InetSocketAddress.createUnresolved(target.hostString, target.port) else endpoint
@@ -87,7 +87,7 @@ object AppUpdater {
 
     private class RemoteDnsSocketFactory(
         private val manager: NetworkManager,
-        private val network: NetworkEntry,
+        private val network: NetworkSummary,
     ) : SocketFactory() {
         override fun createSocket(): Socket = RemoteDnsNetworkSocket(manager, network)
         override fun createSocket(host: String, port: Int): Socket =
@@ -115,7 +115,7 @@ object AppUpdater {
         destDir: File,
         expectedSize: Long = 0L,
         networks: NetworkManager? = null,
-        proxy: NetworkEntry? = null,
+        proxy: NetworkSummary? = null,
         allowHttpForTest: Boolean = false,
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ): File {

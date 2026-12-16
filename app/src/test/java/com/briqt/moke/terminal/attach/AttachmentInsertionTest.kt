@@ -1,0 +1,455 @@
+package com.briqt.moke.terminal.attach
+
+import android.app.Application
+import android.content.pm.ProviderInfo
+import android.net.Uri
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.test.core.app.ApplicationProvider
+import com.briqt.moke.R
+import com.briqt.moke.data.Host
+import com.briqt.moke.data.HostProtocol
+import com.briqt.moke.data.summary
+import com.briqt.moke.terminal.TermSession
+import com.briqt.moke.terminal.TerminalController
+import com.briqt.moke.terminal.TmuxBinding
+import com.briqt.moke.terminal.TmuxClientId
+import com.briqt.moke.terminal.TmuxIntent
+import com.briqt.moke.terminal.TmuxOwnerProof
+import com.briqt.moke.terminal.TmuxPane
+import com.briqt.moke.terminal.TmuxPaneSnapshot
+import com.briqt.moke.terminal.TmuxScope
+import com.briqt.moke.terminal.TmuxScripts
+import com.briqt.moke.terminal.TmuxServerId
+import com.briqt.moke.terminal.TmuxSessionRef
+import com.briqt.moke.ui.AttachmentOverlay
+import com.briqt.moke.ui.AttachmentPick
+import com.briqt.moke.ui.PickerDecision
+import com.briqt.moke.ui.Screen
+import com.briqt.moke.ui.TerminalContentLayout
+import com.briqt.moke.ui.TerminalViewport
+import com.briqt.moke.ui.attachmentAtTop
+import com.briqt.moke.ui.blocker
+import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalTransport
+import com.termux.view.TerminalView
+import java.time.Duration
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowToast
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], application = Application::class)
+class AttachmentInsertionTest {
+    private val app = ApplicationProvider.getApplicationContext<Application>()
+    private val scope = MainScope()
+    private val controller = TerminalController(app)
+    private val attempts = mutableListOf<String>()
+    private var accept = false
+    private var resizes = 0
+    private val transport = object : TerminalTransport {
+        override fun start(session: TerminalSession, columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {}
+        override fun updateSize(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) { resizes++ }
+        override fun close() {}
+        override fun write(data: ByteArray, offset: Int, count: Int) = error("Expected a checked paste")
+        override fun tryWrite(data: ByteArray): Boolean {
+            attempts += data.decodeToString()
+            return accept
+        }
+    }
+    private val session = TerminalSession(transport, 2000, controller)
+    private fun target(host: Host = Host(), persistent: Boolean = true) = TermSession(
+        id = "s", host = host.summary(), keepAliveEligible = persistent, controller = controller, session = session, transport = transport,
+        jumpHost = null, network = null, scopeKey = TmuxScope("host", "session"), tmuxIntent = TmuxIntent.None,
+        title = MutableStateFlow(""), baseTitleState = MutableStateFlow(""), customTitle = MutableStateFlow(null),
+        displayTitleState = MutableStateFlow(""), alive = MutableStateFlow(true), startedAt = 0,
+        scripts = TmuxScripts("", ""), problemText = { "" },
+    )
+    private val ts = target()
+    private val uploads = AttachmentUploads(app, scope) { it === ts }
+    private val receipt = AttachmentStatus.Uploaded(listOf("/dir/图.png", "/dir/b.txt"), "/dir", false)
+
+    @After fun close() = scope.cancel()
+
+    @Test fun shareRejectsTelnetTemporaryReplacedAndFailedSessions() {
+        val anyCurrent = AttachmentUploads(app, scope) { true }
+        assertEquals(R.string.attach_session_gone, anyCurrent.blocker(target(Host(hostProtocol = HostProtocol.TELNET))))
+        assertEquals(R.string.attach_session_gone, anyCurrent.blocker(target(persistent = false)))
+        assertEquals(R.string.attach_session_gone, uploads.blocker(target()))
+        assertEquals(R.string.attach_connecting, uploads.blocker(ts))
+        ts.dataReady.value = true
+        assertEquals(R.string.attach_missing_user, uploads.blocker(ts))
+        ts.attachments.value = AttachmentStatus.Uploading(1, 0, null)
+        assertEquals(R.string.attach_upload_in_progress, uploads.blocker(ts))
+        ts.connectFailed.value = true
+        assertEquals(R.string.attach_session_gone, uploads.blocker(ts))
+    }
+
+    @Test fun pickerReturnRequiresTheSameLiveVisitAndRouteButInputOnlySuppressesInsertion() {
+        val page = Screen.Terminal(ts.id)
+        ts.dataReady.value = true
+        val pick = AttachmentPick(ts, page)
+        assertEquals(PickerDecision.INSERT_IF_UNCHANGED, pick.decision(ts, page, true, true))
+        assertEquals(PickerDecision.REJECT, pick.decision(ts, Screen.Terminal(ts.id), true, true))
+        assertEquals(PickerDecision.REJECT, pick.decision(target().apply { dataReady.value = true }, page, true, true))
+        assertEquals(PickerDecision.REJECT, pick.decision(ts, page, false, true))
+        assertEquals(PickerDecision.UPLOAD_ONLY, pick.decision(ts, page, true, false))
+        ts.noteUserInput()
+        assertEquals(PickerDecision.UPLOAD_ONLY, pick.decision(ts, page, true, true))
+        ts.dataReady.value = false
+        assertEquals(PickerDecision.REJECT, pick.decision(ts, page, true, true))
+    }
+
+    @Test fun abandonedPickerCanBeReplacedAndLateResultsCannotClaimItsSuccessor() = runBlocking {
+        val page = Screen.Terminal(ts.id)
+        val abandoned = AttachmentPick(ts, page)
+        val pending = MutableStateFlow<AttachmentPick?>(abandoned)
+        abandoned.launchOnce(pending, { true }) {}
+        abandoned.launchOnce(pending, { true }) { error("Relaunched after recreation") }
+        val replacement = AttachmentPick(ts, page)
+        assertTrue(abandoned.token != replacement.token)
+        pending.value = replacement
+        val lifecycle = testLifecycle()
+        abandoned.finish(pending, lifecycle, { true }, { null }) { _, _ -> error("Stale callback") }
+        assertSame(replacement, pending.value)
+        replacement.launchOnce(pending, { true }) {}
+        replacement.finish(pending, lifecycle, { true }, { null }) { _, auto -> assertTrue(auto) }
+        assertNull(pending.value)
+    }
+
+    @Test fun failedOrCancelledPickerLaunchReleasesOnlyItsOwnRequest(): Unit = runBlocking {
+        val page = Screen.Terminal(ts.id)
+        val pick = AttachmentPick(ts, page)
+        val pending = MutableStateFlow<AttachmentPick?>(pick)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            pick.launchOnce(pending, { awaitCancellation() }) { error("Cancelled") }
+        }
+        job.cancelAndJoin()
+        assertNull(pending.value)
+        pending.value = pick
+        val failure = runCatching { pick.launchOnce(pending, { true }) { throw SecurityException() } }
+        assertTrue(failure.exceptionOrNull() is SecurityException)
+        assertNull(pending.value)
+        val next = AttachmentPick(ts, page)
+        pending.value = pick
+        pick.launchOnce(pending, { pending.value = next; true }) { error("Changed during validation") }
+        assertSame(next, pending.value)
+    }
+
+    @Test fun supersedingDuringPaneOrRouteCheckDropsTheOldResult() = runBlocking {
+        val page = Screen.Terminal(ts.id)
+        for (replaceDuringPane in listOf(true, false)) {
+            val pick = AttachmentPick(ts, page)
+            val next = AttachmentPick(ts, page)
+            val pending = MutableStateFlow<AttachmentPick?>(pick)
+            pick.finish(pending, testLifecycle(),
+                verifyPane = { if (replaceDuringPane) pending.value = next; true },
+                checkTarget = {
+                    assertTrue(!replaceDuringPane)
+                    pending.value = next
+                    null
+                },
+            ) { _, _ -> error("A newer picker owns this result") }
+            assertSame(next, pending.value)
+        }
+    }
+
+    @Test fun losingForegroundDuringVerificationDisablesInsertionEvenAfterResuming() = runBlocking {
+        for (resume in listOf(false, true)) {
+            val pick = AttachmentPick(ts, Screen.Terminal(ts.id))
+            val pending = MutableStateFlow<AttachmentPick?>(pick)
+            val lifecycle = testLifecycle()
+            var delivered: Boolean? = null
+            pick.finish(pending, lifecycle,
+                verifyPane = {
+                    lifecycle.currentState = Lifecycle.State.STARTED
+                    true
+                },
+                checkTarget = {
+                    if (resume) lifecycle.currentState = Lifecycle.State.RESUMED
+                    null
+                },
+            ) { _, auto -> delivered = auto }
+            assertEquals(false, delivered)
+            assertNull(pending.value)
+        }
+    }
+
+    private fun testLifecycle(): LifecycleRegistry {
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        return owner.lifecycle.apply { currentState = Lifecycle.State.RESUMED }
+    }
+
+    @Test fun openingAnEditorEvenBrieflyLeavesOnlyManualInsertion() {
+        ts.dataReady.value = true
+        val page = Screen.Terminal(ts.id)
+        val pick = AttachmentPick(ts, page)
+        ts.attachmentInputTracker.setBlocked(true)
+        assertNull(ts.attachmentInput())
+        ts.attachmentInputTracker.setBlocked(false)
+        assertEquals(PickerDecision.UPLOAD_ONLY, pick.decision(ts, page, true, true))
+        assertEquals(PickerDecision.INSERT_IF_UNCHANGED, AttachmentPick(ts, page).decision(ts, page, true, true))
+    }
+
+    @Test fun paneRefreshIsSafeButSwitchingAwayOrLosingEvidenceIsSticky() {
+        val owner = TmuxOwnerProof("nonce", 55, 1000, 44, "/dev/pts/4")
+        val server = TmuxServerId(101, 1234, "/socket")
+        val binding = TmuxBinding(ts.scopeKey, owner, TmuxClientId(201, 1200, owner.tty), TmuxSessionRef(server, "a", 1, "a"))
+        val pane = TmuxPaneSnapshot(binding, 1, TmuxPane("%1", "title", "/"))
+        val tracker = ts.attachmentInputTracker
+        val first = tracker.observe(pane)
+        assertEquals(first, tracker.observe(pane.copy(generation = 2)))
+        tracker.observe(pane.copy(pane = pane.pane.copy(id = "%2")))
+        val returned = tracker.observe(pane)
+        assertTrue(returned > first)
+        tracker.observe(null)
+        assertTrue(tracker.observe(pane) > returned)
+        ts.tmuxState.value = ts.tmuxState.value.copy(lastBinding = binding)
+        assertNull(ts.attachmentInput())
+    }
+
+    @Test fun unreadablePastePreservesManualReceiptAndReportsFailure() {
+        ts.attachments.value = receipt
+        val inaccessible = listOf(Uri.parse("content://missing.example.org/file"))
+        for (announced in listOf(false, true)) {
+            uploads.offer(ts, inaccessible, announced)
+            assertSame(receipt, ts.attachments.value)
+            assertEquals(app.getString(R.string.attach_unreadable), ShadowToast.getTextOfLatestToast())
+        }
+    }
+
+    @Test fun cancelledConfirmationCancelledUploadAndFailureRestoreTheManualReceipt() {
+        val uri = Uri.parse("content://files/document")
+        shadowOf(app.packageManager).addOrUpdateProvider(ProviderInfo().apply {
+            authority = uri.authority
+            packageName = "documents"
+            name = "documents.Provider"
+        })
+        ts.attachments.value = receipt
+        uploads.offer(ts, listOf(uri), announced = false)
+        uploads.dismiss(ts, ts.attachments.value as AttachmentStatus.Confirm)
+        assertSame(receipt, ts.attachments.value)
+
+        uploads.offer(ts, listOf(uri), announced = true)
+        assertTrue(ts.attachments.value is AttachmentStatus.Uploading)
+        uploads.cancel(ts)
+        assertSame(receipt, ts.attachments.value)
+
+        uploads.offer(ts, listOf(uri), announced = false)
+        uploads.confirm(ts)
+        // No remote username, so the worker fails before opening a connection.
+        val frames = shadowOf(Looper.getMainLooper())
+        val deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos()
+        while (ts.attachments.value is AttachmentStatus.Uploading && System.nanoTime() < deadline) {
+            frames.idle()
+            Thread.sleep(5)
+        }
+        val failure = ts.attachments.value as AttachmentStatus.Failed
+        assertEquals(app.getString(R.string.attach_missing_user), failure.message)
+        uploads.dismiss(ts, failure)
+        assertSame(receipt, ts.attachments.value)
+        uploads.dismiss(ts, receipt)
+        assertNull(ts.attachments.value)
+    }
+
+    @Test fun acceptedInsertionLeavesACopyableReceiptAndCannotInsertTwice() {
+        ts.attachments.value = receipt
+        assertTrue(uploads.canTake(ts))
+        session.initializeEmulator(80, 24, 10, 20)
+        uploads.insert(ts)
+        assertSame(receipt, ts.attachments.value)
+        assertTrue(attempts.isEmpty())
+        assertEquals(app.getString(R.string.attach_insert_failed), ShadowToast.getTextOfLatestToast())
+
+        ts.dataReady.value = true
+        uploads.insert(ts)
+        assertSame(receipt, ts.attachments.value)
+        assertEquals(listOf("/dir/图.png /dir/b.txt "), attempts)
+        assertEquals(app.getString(R.string.attach_insert_failed), ShadowToast.getTextOfLatestToast())
+
+        val enable = "\u001b[?2004h".toByteArray()
+        session.emulator.append(enable, enable.size)
+        accept = true
+        uploads.insert(ts)
+        assertEquals(receipt.copy(inserted = true), ts.attachments.value)
+        uploads.insert(ts)
+        assertEquals(2, attempts.size)
+        assertEquals("\u001b[200~/dir/图.png /dir/b.txt \u001b[201~", attempts.last())
+    }
+
+    @Test fun missingEmulatorOrFinishedSessionKeepsPathsAvailable() {
+        ts.attachments.value = receipt
+        ts.dataReady.value = true
+        accept = true
+        uploads.insert(ts)
+        assertSame(receipt, ts.attachments.value)
+        session.initializeEmulator(80, 24, 10, 20)
+        session.onTransportFinished(0)
+        shadowOf(Looper.getMainLooper()).idle()
+        uploads.insert(ts)
+        assertSame(receipt, ts.attachments.value)
+        assertTrue(attempts.isEmpty())
+    }
+
+    @Test fun copyIsExplicitAndCleanAndFailureKeepsEvenAnInsertedReceipt() {
+        ts.attachments.value = receipt.copy(inserted = true)
+        uploads.copy(ts) { throw SecurityException() }
+        assertTrue((ts.attachments.value as AttachmentStatus.Uploaded).copyFailed)
+        var clipboard = ""
+        uploads.copy(ts) { clipboard = it }
+        assertEquals("/dir/图.png /dir/b.txt", clipboard)
+        assertNull(ts.attachments.value)
+    }
+
+    @Test fun oldTimerCannotDismissAnotherBatchWithIdenticalPaths() {
+        val old = receipt.copy(inserted = true)
+        val latest = AttachmentStatus.Uploaded(old.paths, old.directory, true)
+        ts.attachments.value = latest
+        uploads.dismiss(ts, old)
+        assertSame(latest, ts.attachments.value)
+    }
+
+    @Test fun scrollingBackAlwaysLeavesTheJumpButtonEdgeClear() {
+        assertTrue(attachmentAtTop(receipt, bottomOccupied = false, topRow = -5, cursorAtBottom = false))
+        assertTrue(attachmentAtTop(receipt, bottomOccupied = true, topRow = 0, cursorAtBottom = false))
+        assertTrue(attachmentAtTop(receipt, bottomOccupied = false, topRow = 0, cursorAtBottom = true))
+        assertTrue(!attachmentAtTop(receipt, bottomOccupied = false, topRow = 0, cursorAtBottom = false))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun overlaysDoNotResizeTheTerminalOrItsTransport() {
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        val owner = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = owner.get()
+        val view = TerminalView(activity, null)
+        view.setTerminalViewClient(controller)
+        view.setTextSize(16)
+        view.attachSession(session)
+        val sizes = mutableListOf<Pair<Int, Int>>()
+        view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> sizes += view.width to view.height }
+        var rendered: AttachmentStatus? = null
+        lateinit var root: RootForTest
+        var overlayHeight = 0
+        val frames = shadowOf(Looper.getMainLooper())
+        try {
+            activity.setContent {
+                root = LocalView.current as RootForTest
+                TerminalContentLayout(Modifier.height(152.dp), { 80 }, {}) {
+                    val status = ts.attachments.collectAsState().value
+                    TerminalViewport(
+                        modifier = Modifier.fillMaxSize(),
+                        hasAttachment = status != null,
+                        terminal = { AndroidView({ view }, Modifier.fillMaxSize()) },
+                        search = { Spacer(Modifier.height(60.dp)) },
+                        attachment = {
+                            SideEffect { rendered = status }
+                            status?.let {
+                                AttachmentOverlay(ts, uploads, it, canInsert = true, focused = true,
+                                    modifier = Modifier.onSizeChanged { size -> overlayHeight = size.height })
+                            }
+                        },
+                        // A panel can occupy the entire viewport while the search bar is open.
+                        bottom = { Spacer(Modifier.fillMaxSize()) },
+                    )
+                    Spacer(Modifier.height(48.dp))
+                }
+            }
+            frames.idleFor(Duration.ofMillis(250))
+            assertTrue(view.height > 0 && view.width > 0)
+            root.measureAndLayoutForTest()
+            val initial = view.width to view.height
+            sizes.clear()
+            resizes = 0
+            // Allow the flow collector, recomposition and subcomposition to take separate frames.
+            fun show(status: AttachmentStatus?) {
+                ts.attachments.value = status
+                repeat(30) {
+                    frames.idle()
+                    Snapshot.sendApplyNotifications()
+                    frames.idleFor(Duration.ofMillis(16))
+                    root.measureAndLayoutForTest()
+                    if (rendered === status) {
+                        root.updateSemanticsForTest()
+                        return
+                    }
+                }
+                assertSame(status, rendered)
+            }
+            for (status in listOf(
+                AttachmentStatus.Confirm(3), AttachmentStatus.Uploading(2, 0, null),
+                AttachmentStatus.Uploading(2, 50, 100), receipt, receipt.copy(inserted = true),
+                AttachmentStatus.Failed("Failed ".repeat(40), true), null,
+            )) {
+                show(status)
+                if (status is AttachmentStatus.Confirm || status === receipt) {
+                    fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+                    val nodes = descendants(root.semanticsOwner.rootSemanticsNode)
+                    val scroll = nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) }.single()
+                    assertTrue("Short cards must allow scrolling to actions", scroll.maxValue() > 0)
+                    val buttons = nodes.filter { SemanticsActions.OnClick in it.config }
+                    assertEquals(if (status === receipt) 3 else 2, buttons.size)
+                    val right = buttons.maxOf { it.positionInRoot.x + it.size.width }
+                    assertTrue("Actions must reach the end of the card", right >= view.width - 8 * root.density.density)
+                }
+                if (status != null) assertTrue("$status overlay=$overlayHeight viewport=${view.height}", overlayHeight in 1 until view.height)
+                assertEquals(initial, view.width to view.height)
+            }
+            show(receipt)
+            frames.idleFor(Duration.ofMillis(3_200))
+            assertSame(receipt, ts.attachments.value)
+            val automatic = receipt.copy(inserted = true)
+            show(automatic)
+            frames.idleFor(Duration.ofMillis(2_900))
+            assertSame(automatic, ts.attachments.value)
+            frames.idleFor(Duration.ofMillis(300))
+            assertNull(ts.attachments.value)
+            assertTrue(sizes.all { it == initial })
+            assertEquals(0, resizes)
+        } finally {
+            owner.pause().stop().destroy()
+            frames.idleFor(Duration.ofMillis(50))
+        }
+    }
+}

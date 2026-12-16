@@ -45,12 +45,12 @@ internal class FilesWork<C : Closeable> {
     private fun owns(ticket: Ticket<C>): Boolean = synchronized(lock) { page === ticket.page }
 
     /** null is no authorization; an empty list is returned only after a complete successful check. */
-    suspend fun inspectNames(ticket: Ticket<C>, names: List<String>, exists: (C, String) -> Boolean): List<String>? {
+    suspend fun <T : Any> inspectEntries(ticket: Ticket<C>, names: List<String>, lookup: (C, String) -> T?): Map<String, T>? {
         if (!current(ticket)) return null
         val captured = names.toList()
         if (captured.isEmpty() || captured.any { !validUploadName(it) }) throw InvalidUploadNames()
         return try {
-            execute(ticket) { connection -> captured.filter { name -> exists(connection, name) } }
+            execute(ticket) { connection -> captured.mapNotNull { name -> lookup(connection, name)?.let { name to it } }.toMap() }
                 .takeIf { current(ticket) }
         } catch (_: ObsoleteFilesOperation) { null }
     }
@@ -60,7 +60,7 @@ internal class FilesWork<C : Closeable> {
         if (!current(ticket)) false else { update(); true }
     }
 
-    /** sshj does not support concurrent SFTP operations or cancellation of every blocking call. */
+    /** Serialize page operations and check the ticket again after waiting for the lock. */
     suspend fun <T> execute(ticket: Ticket<C>, action: (C) -> T): T = ticket.page.io.withLock {
         currentCoroutineContext().ensureActive()
         if (!current(ticket)) throw ObsoleteFilesOperation()

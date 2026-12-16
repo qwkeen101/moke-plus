@@ -29,6 +29,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,13 +47,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.briqt.moke.R
+import com.briqt.moke.core.uniffi.DraftAuth
+import com.briqt.moke.core.uniffi.DraftJump
+import com.briqt.moke.core.uniffi.DraftNetwork
+import com.briqt.moke.core.uniffi.DraftNetworkKind
+import com.briqt.moke.core.uniffi.HostDraft
+import com.briqt.moke.core.uniffi.HostDraftError
+import com.briqt.moke.core.uniffi.LoadState
+import com.briqt.moke.core.uniffi.checkHostDraft
 import com.briqt.moke.data.AuthType
 import com.briqt.moke.data.Host
+import com.briqt.moke.data.HostSummary
+import com.briqt.moke.data.summary
 import com.briqt.moke.data.HostProtocol
-import com.briqt.moke.data.KeyEntry
+import com.briqt.moke.data.KeySummary
 import com.briqt.moke.data.ListState
 import com.briqt.moke.data.MAX_TAILNET_ENTRIES
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.SessionPersistence
 import com.briqt.moke.data.StoreFailure
@@ -76,25 +87,26 @@ import kotlinx.coroutines.launch
 @Composable
 fun HostEditScreen(
     initial: Host?,
-    allHosts: List<Host>,
+    allHosts: List<HostSummary>,
     onSave: suspend (Host) -> StoreResult<Host>,
     onCancel: () -> Unit,
     savedFingerprint: (Host) -> String? = { null },
-    onClearFingerprint: (Host) -> Unit = {},
-    networks: List<NetworkEntry> = emptyList(),
+    /** Clears the shown fingerprint only; false means it changed meanwhile or was not saved. */
+    onClearFingerprint: suspend (Host, String) -> Boolean = { _, _ -> false },
+    networks: List<NetworkSummary> = emptyList(),
     networkLive: MokeViewModel.NetworkLive = MokeViewModel.NetworkLive(),
-    networkEditor: @Composable (kind: NetworkKind, initial: NetworkEntry?, onClose: (String?) -> Unit) -> Unit = { _, _, _ -> },
-    keys: List<KeyEntry> = emptyList(),
-    keyState: ListState<KeyEntry> = ListState.Ready(keys),
-    keyEditor: @Composable (initial: KeyEntry?, mode: KeyCreateMode, onClose: (String?) -> Unit) -> Unit = { _, _, _ -> },
-    loadDevices: suspend (NetworkEntry) -> List<TailnetDevice> = { emptyList() },
+    networkEditor: @Composable (kind: NetworkKind, initial: NetworkSummary?, onClose: (String?) -> Unit) -> Unit = { _, _, _ -> },
+    keys: List<KeySummary> = emptyList(),
+    keyState: ListState<KeySummary> = ListState.Ready(keys),
+    keyEditor: @Composable (initial: KeySummary?, mode: KeyCreateMode, onClose: (String?) -> Unit) -> Unit = { _, _, _ -> },
+    loadDevices: suspend (NetworkSummary) -> List<TailnetDevice> = { emptyList() },
     onSaved: () -> Unit = {},
-    networkState: ListState<NetworkEntry> = ListState.Ready(networks),
-    hostStoreState: ListState<Host> = ListState.Ready(allHosts),
+    networkState: ListState<NetworkSummary> = ListState.Ready(networks),
+    hostStoreState: ListState<HostSummary> = ListState.Ready(allHosts),
     onRetryNetworks: () -> Unit = {},
     /** 代理测速结果（键为网络 id），备用网络两行显示用。 */
     latency: Map<String, NodeLatency> = emptyMap(),
-    onTestLatency: (List<NetworkEntry>) -> Unit = {},
+    onTestLatency: (List<NetworkSummary>) -> Unit = {},
     /** 节点所属订阅（显示到期与流量）。 */
     subscriptions: List<Subscription> = emptyList(),
 ) {
@@ -117,7 +129,7 @@ fun HostEditScreen(
     var backupNetworkId by remember(base.id) { mutableStateOf(base.backupNetworkId) }
     var preferFaster by remember(base.id) { mutableStateOf(base.preferFasterNetwork) }
     var creatingNetwork by remember(base.id) { mutableStateOf<NetworkKind?>(null) }
-    var editingNetwork by remember(base.id) { mutableStateOf<NetworkEntry?>(null) }
+    var editingNetwork by remember(base.id) { mutableStateOf<NetworkSummary?>(null) }
     var choosingDevice by remember(base.id) { mutableStateOf(false) }
     var automaticLabel by remember(base.id) { mutableStateOf<String?>(null) }
     var authenticationChosen by remember(base.id) { mutableStateOf(false) }
@@ -151,51 +163,40 @@ fun HostEditScreen(
     val jumpHost = loadedHosts.firstOrNull { it.id == jumpHostId && it.id != base.id }
     val selectedNetwork = loadedNetworks.firstOrNull { it.id == networkId }
     val selectedKey = loadedKeys.firstOrNull { it.id == keyId }
-    val jumpMissing = hostStoreState is ListState.Ready && jumpHostId.isNotEmpty() && (jumpHost == null || jumpHost.isTelnet)
-    val networkMissing = networkState is ListState.Ready && networkId.isNotEmpty() && selectedNetwork == null && jumpHostId.isEmpty()
-    val keyMissing = !isTelnet && keyState is ListState.Ready && keyId.isNotEmpty() && (selectedKey == null || selectedKey.privateKeyPem.isBlank())
-    val keepLegacyInline = !isTelnet && authType == AuthType.KEY && keyId.isEmpty()
+    val check = checkHostDraft(HostDraft(
+        telnet = isTelnet, host = host, port = port, username = username,
+        auth = DraftAuth.valueOf(authType.name), keyId = keyId, authenticationChosen = authenticationChosen,
+        savedAuth = DraftAuth.valueOf(base.authType.name), savedKeyId = base.keyId, savedInlineKey = base.privateKeyPem.isNotBlank(),
+        useMosh = useMosh, jumpHostId = jumpHostId, networkId = networkId, forwardPorts = forwardPorts,
+        hosts = hostStoreState.loadState(), keys = keyState.loadState(), networks = networkState.loadState(),
+        keyAvailable = selectedKey?.available,
+        jump = jumpHost?.let { j ->
+            DraftJump(j.isTelnet, j.jumpHostId.isNotEmpty(), j.usesKeyStore(),
+                j.keyId.isNotBlank() && loadedKeys.any { it.id == j.keyId && it.available })
+        },
+        network = selectedNetwork?.let { DraftNetwork(DraftNetworkKind.valueOf(it.kind.name), it.proxyType.carriesUdp) },
+    ))
+    val keyMissing = check.keyMissing
+    val keepLegacyInline = check.keepLegacyInline
     val legacyPem = if (keepLegacyInline) base.privateKeyPem else ""
     val legacyPass = if (keepLegacyInline) base.passphrase else ""
-    val moshNoUdp = !isTelnet && useMosh && jumpHostId.isEmpty() && selectedNetwork?.kind == NetworkKind.PROXY && !selectedNetwork.proxyType.carriesUdp
-    val validPort = FormValidation.port(port)
-    val forwardInvalid = if (isTelnet) emptyList() else PortForwards.parsePorts(forwardPorts).invalid
-    val hostError = if (!FormValidation.host(host)) stringResource(R.string.form_host_invalid) else null
-    val portError = if (validPort == null) stringResource(R.string.form_port_invalid) else null
-    val usernameError = if (isTelnet) null else if (username.isBlank() || username.any { it.isISOControl() }) stringResource(R.string.form_username_invalid) else null
-    val keyError = if (isTelnet) null else when {
-        authType == AuthType.KEY && keyState == ListState.Loading -> stringResource(R.string.keys_loading)
-        authType == AuthType.KEY && keyState == ListState.Unreadable -> stringResource(R.string.keys_unreadable)
-        authType == AuthType.KEY && keyMissing -> stringResource(R.string.key_missing_error)
-        authType == AuthType.KEY && keyId.isBlank() && legacyPem.isBlank() -> stringResource(R.string.form_key_required)
-        authType == AuthType.TAILSCALE_SSH && (jumpHostId.isNotEmpty() || selectedNetwork?.kind != NetworkKind.TAILSCALE || validPort != 22) ->
-            stringResource(R.string.tailnet_ssh_route_hint)
-        else -> null
+    val validPort = check.port
+    // Slots: host, port, username, key, jump host, network, forward ports.
+    val errors = check.errors.map { error ->
+        error?.let { hostDraftErrorText(it, check.forward.invalid, selectedNetwork?.name.orEmpty()) }
+    }
+    val hostError = errors[0]
+    val portError = errors[1]
+    val usernameError = errors[2]
+    val keyError = errors[3]
+    val jumpError = errors[4]
+    val networkError = errors[5]
+    val keyFieldVisible = !isTelnet && authType == AuthType.KEY
+    val jumpKeyError = check.errors[4] == HostDraftError.KEYS_UNREADABLE || check.errors[4] == HostDraftError.KEYS_LOADING
+    val jumpSupport = jumpError.takeUnless {
+        check.errors[4] == HostDraftError.HOSTS_UNREADABLE || (jumpKeyError && keyFieldVisible)
     }
     val showKeyDropdownError = keyError != null && keyState is ListState.Ready && (submitted || keyMissing)
-    val jumpNeedsKey = jumpHost != null && !jumpHost.isTelnet && jumpHost.jumpHostId.isEmpty() && jumpHost.usesKeyStore()
-    val jumpKeyMissing = jumpNeedsKey && keyState is ListState.Ready &&
-        (jumpHost.keyId.isBlank() || loadedKeys.none { it.id == jumpHost.keyId && it.privateKeyPem.isNotBlank() })
-    val jumpError = when {
-        jumpHostId.isNotEmpty() && hostStoreState == ListState.Loading -> stringResource(R.string.route_loading)
-        jumpHostId.isNotEmpty() && hostStoreState == ListState.Unreadable -> stringResource(R.string.hosts_unreadable_title)
-        jumpMissing -> stringResource(R.string.route_missing_jump)
-        jumpHost?.jumpHostId?.isNotEmpty() == true -> stringResource(R.string.route_jump_chain)
-        jumpNeedsKey && keyState == ListState.Loading -> stringResource(R.string.keys_loading)
-        jumpNeedsKey && keyState == ListState.Unreadable -> stringResource(R.string.keys_unreadable)
-        jumpKeyMissing -> stringResource(R.string.route_missing_jump_key)
-        else -> null
-    }
-    val networkError = when {
-        jumpHostId.isNotEmpty() -> null
-        networkId.isNotEmpty() && networkState == ListState.Loading -> stringResource(R.string.networks_loading)
-        networkId.isNotEmpty() && networkState == ListState.Unreadable -> stringResource(R.string.networks_unreadable)
-        networkMissing -> stringResource(R.string.network_missing_error)
-        moshNoUdp -> stringResource(R.string.mosh_needs_udp_network, selectedNetwork.name)
-        else -> null
-    }
-    val errors = listOf(hostError, portError, usernameError, keyError, jumpError, networkError,
-        if (forwardInvalid.isNotEmpty()) stringResource(R.string.field_forward_ports_invalid, forwardInvalid.joinToString(", ")) else null)
     fun rawDraft(): List<Any?> {
         val draftKeyId = if (adoptedMigratedKeyId.isNotEmpty() && keyId == adoptedMigratedKeyId) base.keyId else keyId
         return listOf(label, hostProtocol, host, port, username, authType, password, draftKeyId, useMosh,
@@ -244,7 +245,8 @@ fun HostEditScreen(
             useMosh = useMosh, jumpHostId = jumpHostId, networkId = networkId,
             backupNetworkId = savedBackupId(), preferFasterNetwork = preferFaster,
             startupCommand = startupCommand.trim(),
-            loginCommand = loginCommand.trim(), forwardPorts = PortForwards.parsePorts(forwardPorts).ports.joinToString(", "),
+            loginCommand = loginCommand.trim(), forwardPorts = check.forward.ports.joinToString(", "),
+
             group = group.trim(), persistence = persistence,
             tmuxSessionName = if (persistence == SessionPersistence.TMUX) base.tmuxSessionName else "",
             telnetCharset = telnetCharset, telnetBackspace = telnetBackspace,
@@ -253,6 +255,7 @@ fun HostEditScreen(
     fun save() {
         if (submitting) return
         submitted = true
+        failure = null
         val first = errors.indexOfFirst { it != null }
         if (first >= 0) {
             scope.launch { targets[first].reveal(first !in 3..5) }
@@ -260,7 +263,6 @@ fun HostEditScreen(
         }
         val draft = current()
         submitting = true
-        failure = null
         scope.launch {
             try {
                 val result = onSave(draft)
@@ -278,8 +280,10 @@ fun HostEditScreen(
         }
     }
     val fingerprintTarget = if (!isTelnet && validPort != null && FormValidation.host(host)) current() else null
-    val fingerprint = fingerprintTarget?.let(savedFingerprint)
-    var confirmFingerprint by remember(base.id) { mutableStateOf<Host?>(null) }
+    var fingerprintReads by remember { mutableIntStateOf(0) }
+    var fingerprintClearFailed by remember(fingerprintTarget?.host, fingerprintTarget?.port, fingerprintTarget?.fingerprintNamespace) { mutableStateOf(false) }
+    val fingerprint = fingerprintReads.let { fingerprintTarget?.let(savedFingerprint) }
+    var confirmFingerprint by remember(base.id) { mutableStateOf<Pair<Host, String>?>(null) }
     var fingerprintCleared by remember(fingerprintTarget?.host, fingerprintTarget?.port, fingerprintTarget?.fingerprintNamespace) { mutableStateOf(false) }
     val notLoggedIn = stringResource(R.string.net_state_not_logged_in)
     val errorColor = MaterialTheme.colorScheme.error
@@ -318,7 +322,8 @@ fun HostEditScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(modifier = Modifier.editorTarget(targets[7])) {
-                failure?.let { InfoNote(stringResource(R.string.store_save_failed) + "\n" + stringResource(storeFailureMessage(it)), error = true) }
+                failure?.takeUnless { it == StoreFailure.UNREADABLE && hostStoreState == ListState.Unreadable }
+                    ?.let { InfoNote(stringResource(storeFailureMessage(it)), error = true) }
                 if (hostStoreState == ListState.Unreadable) InfoNote(stringResource(R.string.hosts_unreadable_title), error = true)
             }
             FormSectionHeader(stringResource(R.string.host_section_target))
@@ -352,7 +357,10 @@ fun HostEditScreen(
                 Column(modifier = Modifier.editorTarget(targets[4])) {
                     RichDropdown(label = stringResource(R.string.field_jump_host), options = jumpOptions, selectedId = jumpHostId,
                         onSelect = { jumpHostId = it; choosingDevice = false }, enabled = !submitting && hostStoreState is ListState.Ready,
-                        isError = jumpError != null, missingTitle = if (hostStoreState is ListState.Ready) stringResource(R.string.badge_jump_deleted) else stringResource(R.string.field_jump_host), supportingText = jumpError)
+                        isError = jumpError != null, missingTitle = if (hostStoreState is ListState.Ready) stringResource(R.string.badge_jump_deleted) else stringResource(R.string.field_jump_host), supportingText = jumpSupport)
+                    if (jumpKeyError && !keyFieldVisible && keyState == ListState.Unreadable) {
+                        TextButton(onClick = onRetryNetworks) { Text(stringResource(R.string.action_retry)) }
+                    }
                     if (!isTelnet && useMosh && jumpHostId.isNotEmpty()) InfoNote(stringResource(R.string.mosh_jump_hint))
                 }
             }
@@ -364,7 +372,9 @@ fun HostEditScreen(
                         choosingDevice = false
                         if (it == backupNetworkId) backupNetworkId = ""
                     }, enabled = !submitting && jumpHostId.isEmpty() && networkState is ListState.Ready,
-                    isError = networkError != null, missingTitle = if (networkState is ListState.Ready) stringResource(R.string.network_missing_option) else stringResource(R.string.field_network), supportingText = networkError,
+                    isError = networkError != null, missingTitle = if (networkState is ListState.Ready) stringResource(R.string.network_missing_option) else stringResource(R.string.field_network),
+                    supportingText = networkError.takeIf { networkState is ListState.Ready },
+
                     footer = { dismiss ->
                         val limit = loadedNetworks.count { it.kind == NetworkKind.TAILSCALE } >= MAX_TAILNET_ENTRIES
                         DropdownMenuItem(text = { Text(stringResource(R.string.network_new_tailnet_item)) }, enabled = !limit,
@@ -407,11 +417,9 @@ fun HostEditScreen(
                     )
                 }
             }
-            if (jumpHost != null && !jumpHost.isTelnet) {
+            if (jumpHost != null && !jumpHost.isTelnet && (jumpHost.networkId.isEmpty() || networkState is ListState.Ready)) {
                 val via = when {
                     jumpHost.networkId.isEmpty() -> stringResource(R.string.network_direct)
-                    networkState == ListState.Loading -> stringResource(R.string.networks_loading)
-                    networkState == ListState.Unreadable -> stringResource(R.string.networks_unreadable)
                     else -> loadedNetworks.firstOrNull { it.id == jumpHost.networkId }?.name ?: stringResource(R.string.network_missing_option)
                 }
                 InfoNote(stringResource(R.string.network_via_jump, jumpHost.displayName, via))
@@ -551,22 +559,31 @@ fun HostEditScreen(
                 }
             }
             if (!isTelnet && host.isNotBlank()) {
-                TextButton(onClick = { confirmFingerprint = fingerprintTarget }, enabled = fingerprintTarget != null && fingerprint != null && !fingerprintCleared && !submitting, contentPadding = PaddingValues(0.dp)) {
+                TextButton(onClick = { if (fingerprintTarget != null && fingerprint != null) confirmFingerprint = fingerprintTarget to fingerprint }, enabled = fingerprintTarget != null && fingerprint != null && !fingerprintCleared && !submitting, contentPadding = PaddingValues(0.dp)) {
                     Text(stringResource(R.string.hostkey_clear))
                 }
                 Text(when {
                     validPort == null -> stringResource(R.string.form_port_invalid)
                     fingerprintCleared -> stringResource(R.string.hostkey_cleared)
+                    fingerprintClearFailed && fingerprint != null -> stringResource(R.string.hostkey_clear_failed) + "\n" + stringResource(R.string.hostkey_clear_hint, fingerprint)
                     fingerprint != null -> stringResource(R.string.hostkey_clear_hint, fingerprint)
                     else -> stringResource(R.string.hostkey_none)
                 }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
-    confirmFingerprint?.let { target ->
+    confirmFingerprint?.let { (target, shown) ->
         ConfirmDialog(title = stringResource(R.string.hostkey_clear), message = KnownHosts.idOf(target.host, target.port, target.fingerprintNamespace),
             confirmLabel = stringResource(R.string.action_clear_fingerprint), destructive = true,
-            onConfirm = { onClearFingerprint(target); confirmFingerprint = null; fingerprintCleared = true }, onDismiss = { confirmFingerprint = null })
+            onConfirm = {
+                confirmFingerprint = null
+                scope.launch {
+                    val cleared = onClearFingerprint(target, shown)
+                    fingerprintCleared = cleared
+                    fingerprintClearFailed = !cleared
+                    if (!cleared) fingerprintReads++
+                }
+            }, onDismiss = { confirmFingerprint = null })
     }
     if (choosingDevice && networkState is ListState.Ready && selectedNetwork?.kind == NetworkKind.TAILSCALE && jumpHostId.isEmpty()) {
         val chosenNetwork = selectedNetwork
@@ -623,4 +640,32 @@ private fun RevealToggle(revealed: Boolean, onToggle: () -> Unit) {
         Icon(if (revealed) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
             contentDescription = stringResource(if (revealed) R.string.action_hide else R.string.action_reveal))
     }
+}
+
+private fun ListState<*>.loadState(): LoadState = when (this) {
+    ListState.Loading -> LoadState.LOADING
+    ListState.Unreadable -> LoadState.UNREADABLE
+    is ListState.Ready -> LoadState.READY
+}
+
+@Composable
+private fun hostDraftErrorText(error: HostDraftError, invalidPorts: List<String>, networkName: String): String = when (error) {
+    HostDraftError.HOST_INVALID -> stringResource(R.string.form_host_invalid)
+    HostDraftError.PORT_INVALID -> stringResource(R.string.form_port_invalid)
+    HostDraftError.USERNAME_INVALID -> stringResource(R.string.form_username_invalid)
+    HostDraftError.KEYS_LOADING -> stringResource(R.string.keys_loading)
+    HostDraftError.KEYS_UNREADABLE -> stringResource(R.string.keys_unreadable)
+    HostDraftError.KEY_MISSING -> stringResource(R.string.key_missing_error)
+    HostDraftError.KEY_REQUIRED -> stringResource(R.string.form_key_required)
+    HostDraftError.TAILNET_SSH_ROUTE -> stringResource(R.string.tailnet_ssh_route_hint)
+    HostDraftError.ROUTE_LOADING -> stringResource(R.string.route_loading)
+    HostDraftError.HOSTS_UNREADABLE -> stringResource(R.string.hosts_unreadable_title)
+    HostDraftError.JUMP_MISSING -> stringResource(R.string.route_missing_jump)
+    HostDraftError.JUMP_CHAIN -> stringResource(R.string.route_jump_chain)
+    HostDraftError.JUMP_KEY_MISSING -> stringResource(R.string.route_missing_jump_key)
+    HostDraftError.NETWORKS_LOADING -> stringResource(R.string.networks_loading)
+    HostDraftError.NETWORKS_UNREADABLE -> stringResource(R.string.networks_unreadable)
+    HostDraftError.NETWORK_MISSING -> stringResource(R.string.network_missing_error)
+    HostDraftError.MOSH_NEEDS_UDP -> stringResource(R.string.mosh_needs_udp_network, networkName)
+    HostDraftError.FORWARD_PORTS_INVALID -> stringResource(R.string.field_forward_ports_invalid, invalidPorts.joinToString(", "))
 }

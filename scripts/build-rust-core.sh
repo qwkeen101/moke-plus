@@ -99,7 +99,7 @@ else
 fi
 
 echo "==> 校验 core 第三方依赖许可证（禁止仅传染性 GPL / AGPL / LGPL 依赖）"
-META_JSON="$(mktemp "${TMPDIR:-/tmp}/moke-cargo-meta.XXXXXX.json")"
+META_JSON="$(mktemp "${TMPDIR:-/tmp}/moke-cargo-meta.XXXXXX")"
 STAGE=""
 LINK_DIR=""
 complete=false

@@ -115,16 +115,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.PaddingValues
 import com.briqt.moke.LocaleManager
 import com.briqt.moke.R
+import com.briqt.moke.core.uniffi.projectHosts
 import com.briqt.moke.data.AuthType
 import com.briqt.moke.data.GroupBy
-import com.briqt.moke.data.Host
-import com.briqt.moke.data.KeyEntry
+import com.briqt.moke.data.HostSummary
+import com.briqt.moke.data.KeySummary
 import com.briqt.moke.data.SessionPersistence
 import com.briqt.moke.data.ListState
 import com.briqt.moke.data.usesKeyStore
 import com.briqt.moke.net.NetworkRecovery
 import com.briqt.moke.net.RecoveryKind
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.KeyboardMode
 import com.briqt.moke.data.ThemeMode
@@ -145,7 +146,7 @@ import com.briqt.moke.update.UpdateInfo
 fun HomeScreen(
     tab: HomeTab,
     onTab: (HomeTab) -> Unit,
-    hosts: List<Host>,
+    hosts: List<HostSummary>,
     /** 存量凭据解不开（Keystore 密钥失效）：连接页要说明原因，而不是显示成空列表。 */
     credentialsUnreadable: Boolean,
     sessions: List<TermSession>,
@@ -162,12 +163,12 @@ fun HomeScreen(
     onReorderSessionGroups: (List<String>) -> Unit,
     onToggleSessionGroupCollapse: (String) -> Unit,
     onAddHost: () -> Unit,
-    onEditHost: (Host) -> Unit,
-    onOpenHostFiles: (Host) -> Unit,
-    onDuplicateHost: (Host) -> Unit,
-    onDeleteHost: (Host) -> Unit,
-    onConnectHost: (Host) -> Unit,
-    onReorderHosts: (List<Host>) -> Unit,
+    onEditHost: (HostSummary) -> Unit,
+    onOpenHostFiles: (HostSummary) -> Unit,
+    onDuplicateHost: (HostSummary) -> Unit,
+    onDeleteHost: (HostSummary) -> Unit,
+    onConnectHost: (HostSummary) -> Unit,
+    onReorderHosts: (List<HostSummary>) -> Unit,
     onOpenSession: (String) -> Unit,
     onOpenSessionFiles: (TermSession) -> Unit = {},
     onCloseSession: (String) -> Unit,
@@ -180,32 +181,33 @@ fun HomeScreen(
     onOpenAppearance: () -> Unit,
     onOpenTerminalSettings: () -> Unit,
     onOpenAbout: () -> Unit,
-    networks: List<NetworkEntry> = emptyList(),
+    networks: List<NetworkSummary> = emptyList(),
     networkLive: MokeViewModel.NetworkLive = MokeViewModel.NetworkLive(),
     onOpenNetworks: () -> Unit = {},
-    keys: List<KeyEntry> = emptyList(),
-    keyState: ListState<KeyEntry> = ListState.Ready(keys),
+    keys: List<KeySummary> = emptyList(),
+    keyState: ListState<KeySummary> = ListState.Ready(keys),
     onOpenKeys: () -> Unit = {},
     onOpenSync: () -> Unit = {},
     syncSubtitle: String = "",
     /** 点主机连接前的本地检查（已删除的网络/跳板机、从没登录的 tailnet），见 [MokeViewModel.preflight]。 */
-    preflight: (Host) -> MokeViewModel.Preflight = { MokeViewModel.Preflight.Ok },
-    onLoginNetwork: (NetworkEntry) -> Unit = {},
-    hostsState: ListState<Host> = if (credentialsUnreadable) ListState.Unreadable else ListState.Ready(hosts),
-    networkState: ListState<NetworkEntry> = ListState.Ready(networks),
+    preflight: (HostSummary) -> MokeViewModel.Preflight = { MokeViewModel.Preflight.Ok },
+    onLoginNetwork: (NetworkSummary) -> Unit = {},
+    hostsState: ListState<HostSummary> = if (credentialsUnreadable) ListState.Unreadable else ListState.Ready(hosts),
+    networkState: ListState<NetworkSummary> = ListState.Ready(networks),
     onRetryReads: () -> Unit = {},
     onEndTmux: suspend (String, TmuxSelection) -> Boolean = { _, _ -> false },
     onTmuxRefresh: (String) -> Unit = {},
-    onRecover: (Host, NetworkRecovery) -> Unit = { host, recovery ->
+    onRecover: (HostSummary, NetworkRecovery) -> Unit = { host, recovery ->
         when (recovery.kind) {
             RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK -> recovery.network?.let(onLoginNetwork)
             RecoveryKind.EDIT_HOST -> onEditHost(recovery.targetHostId?.let { id -> hosts.firstOrNull { it.id == id } } ?: host)
             RecoveryKind.RETRY -> onRetryReads()
+            RecoveryKind.USE_SSH -> Unit
         }
     },
 ) {
-    var pendingPreflight by remember { mutableStateOf<Pair<Host, MokeViewModel.Preflight>?>(null) }
-    val connect: (Host) -> Unit = { host ->
+    var pendingPreflight by remember { mutableStateOf<Pair<HostSummary, MokeViewModel.Preflight>?>(null) }
+    val connect: (HostSummary) -> Unit = { host ->
         when (val p = preflight(host)) {
             MokeViewModel.Preflight.Ok -> onConnectHost(host)
             else -> pendingPreflight = host to p
@@ -217,17 +219,17 @@ fun HomeScreen(
     val closeRequest: (String) -> Unit = { id ->
         sessions.firstOrNull { it.id == id }?.let { session ->
             val state = session.tmuxState.value
-            val observeCurrent = observesCurrentTmux(session.host.useMosh,
+            val observeCurrent = observesCurrentTmux(session.usesMosh,
                 session.host.persistence == SessionPersistence.TMUX, session.tmuxIntent)
             if (requiresSessionCloseChoice(state, confirmClose, observeCurrent, session.alive.value)) {
                 val viaJump = session.jumpHost?.let { closeResources.getString(R.string.tmux_via_jump, it.displayName) }.orEmpty()
-                val label = tmuxTargetLabel(session.host.protocol, session.host.username, session.host.host, session.host.port, viaJump)
+                val label = tmuxTargetLabel(session.protocol, session.host.username, session.host.host, session.host.port, viaJump)
                 pendingClose = id to freezeSessionCloseTarget(state, session.displayTitle.value, label, observeCurrent)
             } else onCloseSession(id)
         }
     }
     // 删除主机会连同密码 / 私钥 / 指纹一起删掉且无法恢复：一律二次确认（危险操作不走"撤销"）。
-    var pendingDeleteHost by remember { mutableStateOf<Host?>(null) }
+    var pendingDeleteHost by remember { mutableStateOf<HostSummary?>(null) }
     val showAddHostFab = tab == HomeTab.Connections && hostsState is ListState.Ready
     var addHostFabTop by remember { mutableStateOf<Float?>(null) }
     LaunchedEffect(showAddHostFab) {
@@ -242,7 +244,7 @@ fun HomeScreen(
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (isActive) {
                 visibleSessions.filter {
-                    it.alive.value && observesCurrentTmux(it.host.useMosh,
+                    it.alive.value && observesCurrentTmux(it.usesMosh,
                         it.host.persistence == SessionPersistence.TMUX, it.tmuxIntent)
                 }.forEach { refreshSession(it.id) }
                 delay(5_000)
@@ -420,7 +422,7 @@ fun HomeScreen(
             is MokeViewModel.Preflight.Refused -> ConfirmDialog(
                 title = stringResource(R.string.preflight_refused_title),
                 message = p.reason,
-                confirmLabel = stringResource(p.recovery?.let(::recoveryActionLabel) ?: R.string.action_ok),
+                confirmLabel = stringResource(p.recovery?.let { recoveryActionLabel(it, host.id) } ?: R.string.action_ok),
                 onConfirm = { pendingPreflight = null; p.recovery?.let { onRecover(host, it) } },
                 onDismiss = { pendingPreflight = null },
             )
@@ -431,7 +433,7 @@ fun HomeScreen(
     pendingClose?.let { (id, target) ->
         sessions.firstOrNull { it.id == id }?.let { session ->
             val state by session.tmuxState.collectAsState()
-            val observeCurrent = observesCurrentTmux(session.host.useMosh,
+            val observeCurrent = observesCurrentTmux(session.usesMosh,
                 session.host.persistence == SessionPersistence.TMUX, session.tmuxIntent)
             SessionCloseDialog(
                 target = target,
@@ -466,23 +468,23 @@ private fun NavIcon(spec: NavSpec) {
 @Composable
 private fun ConnectionsContent(
     padding: PaddingValues,
-    hosts: List<Host>,
+    hosts: List<HostSummary>,
     groupOrder: List<String>,
     collapsed: Set<String>,
     onToggleCollapse: (String) -> Unit,
     onReorderGroups: (List<String>) -> Unit,
-    onReorderHosts: (List<Host>) -> Unit,
-    onEdit: (Host) -> Unit,
-    onFiles: (Host) -> Unit,
-    onDuplicate: (Host) -> Unit,
-    onDelete: (Host) -> Unit,
-    onConnect: (Host) -> Unit,
-    networks: List<NetworkEntry>,
+    onReorderHosts: (List<HostSummary>) -> Unit,
+    onEdit: (HostSummary) -> Unit,
+    onFiles: (HostSummary) -> Unit,
+    onDuplicate: (HostSummary) -> Unit,
+    onDelete: (HostSummary) -> Unit,
+    onConnect: (HostSummary) -> Unit,
+    networks: List<NetworkSummary>,
     networkLive: MokeViewModel.NetworkLive,
-    hostsState: ListState<Host>,
-    networkState: ListState<NetworkEntry>,
-    keys: List<KeyEntry>,
-    keyState: ListState<KeyEntry>,
+    hostsState: ListState<HostSummary>,
+    networkState: ListState<NetworkSummary>,
+    keys: List<KeySummary>,
+    keyState: ListState<KeySummary>,
     onRetryReads: () -> Unit,
     fabTop: Float?,
 ) {
@@ -502,7 +504,7 @@ private fun ConnectionsContent(
     val expiredLabel = stringResource(R.string.net_state_expired)
     val errorColor = MaterialTheme.colorScheme.error
     val neutral = MaterialTheme.colorScheme.onSurfaceVariant
-    val routeBadge: (Host) -> BadgeSpec? = { h ->
+    val routeBadge: (HostSummary) -> BadgeSpec? = { h ->
         // 有跳板机时第一跳实际走的是跳板机的网络（F2），卡片要标真正在用的那个。
         val jump = hosts.firstOrNull { it.id == h.jumpHostId }
         val effective = if (h.jumpHostId.isNotBlank()) jump else h
@@ -514,8 +516,8 @@ private fun ConnectionsContent(
             h.jumpHostId.isNotBlank() && hostsState == ListState.Unreadable -> BadgeSpec(unreadableHosts, errorColor)
             h.jumpHostId.isNotBlank() && (jump == null || jump.isTelnet) -> BadgeSpec(deletedJump, errorColor)
             (jumpNeedsKey || hostNeedsKey) && keyState == ListState.Unreadable -> BadgeSpec(unreadableKeys, errorColor)
-            jump != null && jumpNeedsKey && keyState is ListState.Ready && (jump.keyId.isBlank() || keysById[jump.keyId]?.privateKeyPem.isNullOrBlank()) -> BadgeSpec(deletedKey, errorColor)
-            hostNeedsKey && keyState is ListState.Ready && (h.keyId.isBlank() || keysById[h.keyId]?.privateKeyPem.isNullOrBlank()) -> BadgeSpec(deletedKey, errorColor)
+            jump != null && jumpNeedsKey && keyState is ListState.Ready && (jump.keyId.isBlank() || keysById[jump.keyId]?.available != true) -> BadgeSpec(deletedKey, errorColor)
+            hostNeedsKey && keyState is ListState.Ready && (h.keyId.isBlank() || keysById[h.keyId]?.available != true) -> BadgeSpec(deletedKey, errorColor)
             effective == null || effective.networkId.isBlank() -> null
             networkState == ListState.Loading -> BadgeSpec(loadingNetworks, neutral)
             networkState == ListState.Unreadable -> BadgeSpec(unreadableNetworks, errorColor)
@@ -550,11 +552,7 @@ private fun ConnectionsContent(
         )
         return
     }
-    fun keyOf(h: Host) = h.group.ifBlank { UNGROUPED_KEY }
-    // 固定按项目分组。分组显示顺序=持久化顺序（过滤到当前存在的组）+ 首次出现的新组补末尾。
-    val present = hosts.map { keyOf(it) }.distinct()
-    val orderedKeys = groupOrder.filter { it in present } + present.filter { it !in groupOrder }
-    val hasNamedGroup = present.any { it != UNGROUPED_KEY }
+    val projection = remember(hosts, groupOrder) { projectHosts(hosts.map { it.group }, groupOrder) }
     var listBottom by remember { mutableStateOf(0f) }
     val density = LocalDensity.current
     // Root coordinates already account for the bottom bar and consumed Scaffold insets.
@@ -567,7 +565,7 @@ private fun ConnectionsContent(
     val listModifier = Modifier.fillMaxSize().onGloballyPositioned { listBottom = it.boundsInRoot().bottom }
 
     Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
-        if (!hasNamedGroup) {
+        if (!projection.grouped) {
             // 一台主机都没设分组 → 退化成无分组头的平铺列表，仍可长按拖动重排。
             ReorderableColumn(
                 items = hosts,
@@ -584,16 +582,15 @@ private fun ConnectionsContent(
                 }
             }
         } else {
-            val groups = orderedKeys.map { k -> ReorderGroup(k, hosts.filter { keyOf(it) == k }) }
+            val groups = projection.groups(hosts)
             GroupedReorderableList(
                 groups = groups,
                 itemKey = { it.id },
                 collapsed = collapsed,
                 onReorderGroups = onReorderGroups,
                 onReorderItems = { groupKey, newItems ->
-                    val members = hosts.filter { keyOf(it) == groupKey }.map { it.id }.toSet()
                     val byId = hosts.associateBy { it.id }
-                    val order = mergeSessionOrder(hosts.map { it.id }, newItems.map { it.id }.filter { it in members })
+                    val order = projection.dragOrder(hosts.map { it.id }, groupKey, newItems.map { it.id })
                     onReorderHosts(order.map { byId.getValue(it) })
                 },
                 modifier = listModifier,
@@ -604,7 +601,7 @@ private fun ConnectionsContent(
                     val key = group.key
                     CenteredItem {
                         GroupHeaderRow(
-                            name = if (key == UNGROUPED_KEY) stringResource(R.string.ungrouped) else group.label,
+                            name = group.label.ifBlank { stringResource(R.string.ungrouped) },
                             count = group.items.size,
                             collapsed = key in collapsed,
                             onToggle = { onToggleCollapse(key) },
@@ -623,9 +620,6 @@ private fun ConnectionsContent(
         }
     }
 }
-
-// 未分组分桶的哨兵键（不直接展示，展示时本地化为 R.string.ungrouped）。
-private const val UNGROUPED_KEY = "\u0000__ungrouped__"
 
 /** 会话页顶栏 ⋮：「分组」「排序」两组单选（当前项打勾），与文件页的 ⋮ 菜单同一形态。 */
 @Composable
@@ -741,7 +735,7 @@ internal fun GroupHeaderRow(
 
 @Composable
 private fun HostCard(
-    host: Host,
+    host: HostSummary,
     onConnect: () -> Unit,
     onEdit: () -> Unit,
     onFiles: () -> Unit,
@@ -882,20 +876,19 @@ private fun SessionsContent(
         return
     }
     val context = LocalContext.current
-    val groupLabels = sessions.associate { ts ->
-        val directory = key(ts.id) { ts.directory.collectAsState().value }
-        ts.id to sessionGroupLabel(groupBy, ts.host, ts.scopeKey.targetStamp,
-            directory?.path, directory?.targetKey, directory?.targetLabel)
-    }
-    fun keyOf(ts: TermSession): String = groupLabels.getValue(ts.id).key
+    // Sample activity on each composition. A session object can outlive many activity updates.
+    val rows = sessions.map { ts -> ts.listRow(key(ts.id) { ts.directory.collectAsState().value }) }
     var editingTitleId by remember { mutableStateOf<String?>(null) }
     // 长按会话后原地松手弹出的菜单（与行尾 ⋮ 同一个）：长按由重排列表判定，所以状态放在这层。
     var menuFor by remember { mutableStateOf<String?>(null) }
     // 拖动换位后立即按手动顺序显示，不等排序设置写入后回流（否则会闪回时间顺序一帧）。
     var pendingManual by remember { mutableStateOf(false) }
     LaunchedEffect(sortBy) { pendingManual = false }
-    val manual = sortBy == SortBy.MANUAL || pendingManual
-    val cmp = sessionComparator(sortBy)
+    val effectiveSort = if (pendingManual) SortBy.MANUAL else sortBy
+    val projection = remember(rows, groupBy, effectiveSort, groupOrder) {
+        sessionProjection(rows, groupBy, effectiveSort, groupOrder)
+    }
+    val groups = projection.groups(sessions)
     val switchedToManual = stringResource(R.string.sessions_sorted_manually)
 
     // 任何排序下手势都一致：长按后拖动 = 换位。非手动排序时换位即切到「手动」，并以当前所见顺序为准保存。
@@ -903,7 +896,7 @@ private fun SessionsContent(
         // A long-press with slight finger jitter ends as a "drag" that moved nothing: not a reorder.
         if (order == visible) return
         onReorder(order)
-        if (!manual) {
+        if (effectiveSort != SortBy.MANUAL) {
             pendingManual = true
             onSortBy(SortBy.MANUAL)
             Toast.makeText(context, switchedToManual, Toast.LENGTH_SHORT).show()
@@ -922,8 +915,8 @@ private fun SessionsContent(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
-        if (groupBy == GroupBy.NONE) {
-            val ordered = if (manual) sessions else sessions.sortedWith(cmp)
+        if (!projection.grouped) {
+            val ordered = groups.single().items
             ReorderableColumn(
                 items = ordered,
                 key = { it.id },
@@ -934,24 +927,15 @@ private fun SessionsContent(
                 onItemHold = { menuFor = it.id },
             ) { ts, dragging, handle -> card(ts, dragging, handle) }
         } else {
-            // 分组显示顺序：内存顺序（过滤到当前存在的组）+ 首次出现的新组补末尾。
-            val present = sessions.map { keyOf(it) }.distinct()
-            val orderedKeys = groupOrder.filter { it in present } + present.filter { it !in groupOrder }
-            val groups = orderedKeys.map { k ->
-                val items = sessions.filter { keyOf(it) == k }
-                ReorderGroup(k, if (manual) items else items.sortedWith(cmp),
-                    groupLabels.values.first { it.key == k }.label)
-            }
             GroupedReorderableList(
                 groups = groups,
                 itemKey = { it.id },
                 collapsed = collapsed,
                 onReorderGroups = onReorderGroups,
                 onReorderItems = { groupKey, newItems ->
-                    // 底稿取当前所见顺序（时间排序时即各组排好序后的拼接），只替换被拖动的这一组。
-                    val base = if (manual) sessions.map { it.id } else groups.flatMap { g -> g.items.map { it.id } }
-                    val members = sessions.filter { keyOf(it) == groupKey }.map { it.id }.toSet()
-                    commitOrder(mergeSessionOrder(base, newItems.map { it.id }.filter { it in members }), base)
+                    val ids = sessions.map { it.id }
+                    val order = projection.dragOrder(ids, groupKey, newItems.map { it.id })
+                    commitOrder(order, projection.dragBase.map { ids[it.toInt()] })
                 },
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp),
@@ -992,12 +976,6 @@ private fun SessionsContent(
     }
 }
 
-/** 会话组内排序比较器（CREATED=创建时间倒序、UPDATED=最后活动时间倒序；MANUAL 不走此处）。 */
-private fun sessionComparator(sortBy: SortBy): Comparator<TermSession> = when (sortBy) {
-    SortBy.UPDATED -> compareByDescending { it.lastActivityAt }
-    else -> compareByDescending { it.startedAt }
-}
-
 @Composable
 private fun SessionCard(
     ts: TermSession,
@@ -1017,7 +995,7 @@ private fun SessionCard(
     // 副标题：连接名 · mosh/Telnet（SSH 是默认，不标）· 已结束。
     val subtitle = androidx.compose.ui.text.AnnotatedString(buildString {
         append(ts.host.displayName)
-        if (ts.host.isTelnet) append(" · Telnet") else if (ts.host.useMosh) append(" · mosh")
+        if (ts.host.isTelnet) append(" · Telnet") else if (ts.usesMosh) append(" · mosh")
         if (!alive) append(" · ").append(ended)
     })
     // 行尾与主机行一致用 ⋮：点按与长按打开同一份菜单（锚定行尾），破坏性的「关闭会话」放在分隔线后。
@@ -1076,12 +1054,12 @@ private fun SettingsMenuContent(
     onOpenAppearance: () -> Unit,
     onOpenTerminalSettings: () -> Unit,
     onOpenAbout: () -> Unit,
-    networks: List<NetworkEntry>,
+    networks: List<NetworkSummary>,
     networkLive: MokeViewModel.NetworkLive,
     onOpenNetworks: () -> Unit,
-    networkState: ListState<NetworkEntry>,
-    keys: List<KeyEntry>,
-    keyState: ListState<KeyEntry>,
+    networkState: ListState<NetworkSummary>,
+    keys: List<KeySummary>,
+    keyState: ListState<KeySummary>,
     onOpenKeys: () -> Unit,
     onOpenSync: () -> Unit,
     syncSubtitle: String,

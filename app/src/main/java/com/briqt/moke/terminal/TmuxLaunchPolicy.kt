@@ -10,6 +10,10 @@ object TmuxLaunchPolicy {
         route is Route.Ok && scope.networkEpoch == networkEpoch &&
             scope.targetStamp == TmuxTargetStamp.of(route.host, route.jump, route.network)
 
+    /** A one-time SSH fallback stays with the route it was chosen on; any other route uses the host setting. */
+    fun keepsSshFallback(sshInsteadOfMosh: Boolean, scope: TmuxScope, route: Route, networkEpoch: Long): Boolean =
+        sshInsteadOfMosh && matches(scope, route, networkEpoch)
+
     fun requestsPicker(route: Route): Boolean =
         route is Route.Ok && route.host.persistence == SessionPersistence.TMUX
 
@@ -36,7 +40,6 @@ object TmuxLaunchPolicy {
             !binding.session.sameInstance(target)) return false
         val observation = snapshot.observation
         // A verified flag alone must not bless a binding left over from another peer/client observation.
-        return TmuxCoordinatorRules.verified(observation, binding.owner.nonce, requireOwner = true, socket = binding.server.socketPath) &&
-            TmuxCoordinatorRules.binding(binding.scope, observation) == binding
+        return TmuxCoordinatorRules.confirmed(observation, binding)
     }
 }

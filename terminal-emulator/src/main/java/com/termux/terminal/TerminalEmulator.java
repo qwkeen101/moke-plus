@@ -1,8 +1,11 @@
 package com.termux.terminal;
 
-import android.util.Base64;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
@@ -91,8 +94,9 @@ public final class TerminalEmulator {
     /** The number of parameter arguments including colon separated sub-parameters. */
     private static final int MAX_ESCAPE_PARAMETERS = 32;
 
-    /** Needs to be large enough to contain reasonable OSC 52 pastes. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
+    /** [moke] OSC 52 frames may carry large copies; matches tmux's default input buffer so the terminal is not the narrowest hop. */
+    static final int MAX_OSC52_STRING_LENGTH = 1 << 20;
 
     /** DECSET 1 - application cursor keys. */
     private static final int DECSET_BIT_APPLICATION_CURSOR_KEYS = 1;
@@ -138,6 +142,15 @@ public final class TerminalEmulator {
 
     /** Advances at each scroll-routing/encoding or buffer transition, including transitions in one append. */
     private long mInputModeGeneration;
+    private long mContentVersion, mScreenEpoch;
+
+    public long getContentVersion() { return mContentVersion; }
+    public long getScreenEpoch() { return mScreenEpoch; }
+
+    /** Called on the emulator owner thread. */
+    public TerminalTextSnapshot textSnapshot(int col, int row) {
+        return TerminalTextSnapshot.capture(this, col, row);
+    }
     private ResizeAnchor mMainResizeAnchor, mAltResizeAnchor;
 
     private static final class ResizeAnchor {
@@ -210,6 +223,10 @@ public final class TerminalEmulator {
     private final StringBuilder mOSCOrDeviceControlArgs = new StringBuilder();
     /** [moke] OSC 7 keeps raw payloads and rejects lossy frames without changing legacy OSC handling. */
     private boolean mOSCIsDirectory;
+    /** [moke] OSC 52: oversized, malformed or query frames are dropped whole. */
+    private boolean mOSCIsClipboard;
+    /** [moke] An illegal control character arrived inside an OSC 52 frame or before its command number ended. */
+    private boolean mOSCClipboardInvalid;
     private boolean mOSCArgsTruncated;
     private boolean mOSCArgsInvalidUtf8;
 
@@ -445,6 +462,7 @@ public final class TerminalEmulator {
             throw new IllegalArgumentException("rows=" + rows + ", columns=" + columns);
         }
 
+        mContentVersion++;
         // Geometry cancels view motion independently; it does not change the program's input protocol.
         if (mRows != rows) {
             mRows = rows;
@@ -463,6 +481,8 @@ public final class TerminalEmulator {
             mRightMargin = mColumns;
         }
 
+        mMainBuffer.clearAllMarginWraps();
+        mAltBuffer.clearAllMarginWraps();
         resizeScreen();
     }
 
@@ -609,6 +629,7 @@ public final class TerminalEmulator {
      * @param length the number of bytes in the array to process
      */
     public void append(byte[] buffer, int length) {
+        if (length > 0) mContentVersion++;
         for (int i = 0; i < length; i++)
             processByte(buffer[i]);
     }
@@ -648,6 +669,12 @@ public final class TerminalEmulator {
                         // on binary input. XTerm does not allow them in utf-8:
                         // "It is not possible to use a C1 control obtained from decoding the
                         // UTF-8 text" - http://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+                        // [moke] Inside an OSC 52 frame or its command number it still rejects the frame.
+                        if (isReadingClipboardOsc()) {
+                            processCodePoint(codePoint);
+                        } else if (mEscapeState == ESC_OSC && mOSCOrDeviceControlArgs.indexOf(";") < 0) {
+                            mOSCClipboardInvalid = true;
+                        }
                     } else {
                         switch (Character.getType(codePoint)) {
                             case Character.UNASSIGNED:
@@ -660,8 +687,8 @@ public final class TerminalEmulator {
             } else {
                 // Not a UTF-8 continuation byte so replace the entire sequence up to now with the replacement char:
                 mUtf8Index = mUtf8ToFollow = 0;
-                if (isReadingDirectoryOsc()) {
-                    mOSCArgsInvalidUtf8 = true;
+                if (isReadingDirectoryOsc() || isReadingClipboardOsc()) {
+                    if (mOSCIsDirectory) mOSCArgsInvalidUtf8 = true;
                     processCodePoint(UNICODE_REPLACEMENT_CHAR);
                 } else {
                     emitCodePoint(UNICODE_REPLACEMENT_CHAR);
@@ -699,6 +726,10 @@ public final class TerminalEmulator {
         return mOSCIsDirectory && (mEscapeState == ESC_OSC || mEscapeState == ESC_OSC_ESC);
     }
 
+    private boolean isReadingClipboardOsc() {
+        return mOSCIsClipboard && (mEscapeState == ESC_OSC || mEscapeState == ESC_OSC_ESC);
+    }
+
     public void processCodePoint(int b) {
         // [moke] Preserve OSC 7 payloads for client-side validation instead of interpreting or dropping
         // embedded controls. CAN/SUB still cancel the frame. This also keeps oversized frames contained.
@@ -714,6 +745,37 @@ public final class TerminalEmulator {
                     continueSequence(ESC_OSC);
                     doOsc(b);
                 }
+                return;
+            }
+        }
+
+        // [moke] OSC 52: an illegal control character rejects the whole frame and nothing in it is executed; the
+        // rest is consumed up to BEL or ST. CAN/SUB still cancel the frame.
+        if (mEscapeState == ESC_OSC || mEscapeState == ESC_OSC_ESC) {
+            if (isReadingClipboardOsc() && b != 24 && b != 26) {
+                if (mEscapeState == ESC_OSC_ESC) {
+                    if (b == '\\') {
+                        doOscEsc(b);
+                        return;
+                    }
+                    // ESC not starting ST is itself illegal; b is then read as frame content.
+                    mOSCClipboardInvalid = true;
+                    continueSequence(ESC_OSC);
+                }
+                if (b == 7 || b == 27) {
+                    doOsc(b);
+                } else if (isOsc52IllegalControl(b)) {
+                    mOSCClipboardInvalid = true;
+                    continueSequence(ESC_OSC);
+                } else {
+                    doOsc(b);
+                }
+                return;
+            }
+            // A control inside the command number is consumed and must not let the remaining digits read as 52.
+            if (mEscapeState == ESC_OSC && isOsc52IllegalControl(b) && b != 24 && b != 26
+                && mOSCOrDeviceControlArgs.indexOf(";") < 0) {
+                mOSCClipboardInvalid = true;
                 return;
             }
         }
@@ -740,8 +802,13 @@ public final class TerminalEmulator {
                 if (mLeftMargin == mCursorCol) {
                     // Jump to previous line if it was auto-wrapped.
                     int previousRow = mCursorRow - 1;
-                    if (previousRow >= 0 && mScreen.getLineWrap(previousRow)) {
-                        mScreen.clearLineWrap(previousRow);
+                    if (mLeftMargin == 0 && mRightMargin == mColumns) {
+                        if (previousRow >= 0 && mScreen.getLineWrap(previousRow)) {
+                            mScreen.clearLineWrap(previousRow);
+                            setCursorRowCol(previousRow, mRightMargin - 1);
+                        }
+                    } else if (previousRow >= mTopMargin && mScreen.hasMarginWrap(previousRow, mLeftMargin, mRightMargin)) {
+                        mScreen.clearMarginWrap(previousRow);
                         setCursorRowCol(previousRow, mRightMargin - 1);
                     }
                 } else {
@@ -881,10 +948,9 @@ public final class TerminalEmulator {
                                     int bottom = Math.min(getArg(argIndex++, mRows, true) + effectiveTopMargin, effectiveBottomMargin);
                                     int right = Math.min(getArg(argIndex, mColumns, true) + effectiveLeftMargin, effectiveRightMargin);
                                     long style = getStyle();
-                                    for (int row = top - 1; row < bottom; row++)
-                                        for (int col = left - 1; col < right; col++)
-                                            if (!selective || (TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0)
-                                                mScreen.setChar(col, row, fillChar, keepVisualAttributes ? mScreen.getStyleAt(row, col) : style);
+                                    for (int row = top - 1; row < bottom; row++) {
+                                        eraseOrFillRowRange(row, left - 1, right, fillChar, style, selective, keepVisualAttributes);
+                                    }
                                 }
                                 break;
                             case 'r': // "${CSI}${TOP}${LEFT}${BOTTOM}${RIGHT}${ATTRIBUTES}$r"
@@ -1254,41 +1320,37 @@ public final class TerminalEmulator {
             case 'J': // Selective erase in display (DECSED) - http://www.vt100.net/docs/vt510-rm/DECSED.
             case 'K': // Selective erase in line (DECSEL) - http://vt100.net/docs/vt510-rm/DECSEL.
                 mAboutToAutoWrap = false;
-                int fillChar = ' ';
-                int startCol = -1;
-                int startRow = -1;
-                int endCol = -1;
-                int endRow = -1;
                 boolean justRow = (b == 'K');
+                long style = getStyle();
                 switch (getArg0(0)) {
                     case 0: // Erase from the active position to the end, inclusive (default).
-                        startCol = mCursorCol;
-                        startRow = mCursorRow;
-                        endCol = mColumns;
-                        endRow = justRow ? (mCursorRow + 1) : mRows;
+                        eraseOrFillRowRange(mCursorRow, mCursorCol, mColumns, ' ', style, true, false);
+                        if (!justRow) {
+                            for (int row = mCursorRow + 1; row < mRows; row++) {
+                                eraseOrFillRowRange(row, 0, mColumns, ' ', style, true, false);
+                            }
+                        }
                         break;
                     case 1: // Erase from start to the active position, inclusive.
-                        startCol = 0;
-                        startRow = justRow ? mCursorRow : 0;
-                        endCol = mCursorCol + 1;
-                        endRow = mCursorRow + 1;
+                        if (!justRow) {
+                            for (int row = 0; row < mCursorRow; row++) {
+                                eraseOrFillRowRange(row, 0, mColumns, ' ', style, true, false);
+                            }
+                        }
+                        eraseOrFillRowRange(mCursorRow, 0, mCursorCol + 1, ' ', style, true, false);
                         break;
                     case 2: // Erase all of the display/line.
-                        startCol = 0;
-                        startRow = justRow ? mCursorRow : 0;
-                        endCol = mColumns;
-                        endRow = justRow ? (mCursorRow + 1) : mRows;
+                        if (justRow) {
+                            eraseOrFillRowRange(mCursorRow, 0, mColumns, ' ', style, true, false);
+                        } else {
+                            for (int row = 0; row < mRows; row++) {
+                                eraseOrFillRowRange(row, 0, mColumns, ' ', style, true, false);
+                            }
+                        }
                         break;
                     default:
                         unknownSequence(b);
                         break;
-                }
-                long style = getStyle();
-                for (int row = startRow; row < endRow; row++) {
-                    for (int col = startCol; col < endCol; col++) {
-                        if ((TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0)
-                            mScreen.setChar(col, row, fillChar, style);
-                    }
                 }
                 break;
             case 'h':
@@ -1378,6 +1440,8 @@ public final class TerminalEmulator {
                 if (!setting) {
                     mLeftMargin = 0;
                     mRightMargin = mColumns;
+                    mMainBuffer.clearAllMarginWraps();
+                    mAltBuffer.clearAllMarginWraps();
                 }
                 break;
             case 1000:
@@ -1408,6 +1472,7 @@ public final class TerminalEmulator {
                 if (newScreen != mScreen) {
                     boolean resized = !(newScreen.mColumns == mColumns && newScreen.mScreenRows == mRows);
                     if (setting) saveCursor();
+                    mScreenEpoch++;
                     mScreen = newScreen;
                     mInputModeGeneration++;
                     if (setting) {
@@ -1538,6 +1603,13 @@ public final class TerminalEmulator {
             }
         } else {
             if (newCursorRow == mBottomMargin) {
+                if (mBottomMargin < mRows) {
+                    if (mLeftMargin == 0 && mRightMargin == mColumns) {
+                        mScreen.clearLineWrap(mBottomMargin - 1);
+                    } else {
+                        mScreen.clearMarginWrap(mBottomMargin - 1);
+                    }
+                }
                 scrollDownOneLine();
                 newCursorRow = mBottomMargin - 1;
             }
@@ -1554,6 +1626,12 @@ public final class TerminalEmulator {
         switch (b) {
             case '8': // Esc # 8 - DEC screen alignment test - fill screen with E's.
                 mScreen.blockSet(0, 0, mColumns, mRows, 'E', getStyle());
+                if (mScreen.getActiveTranscriptRows() > 0) {
+                    mScreen.clearLineWrap(-1);
+                }
+                for (int row = 0; row < mRows; row++) {
+                    mScreen.clearLineWrap(row);
+                }
                 break;
             default:
                 unknownSequence(b);
@@ -1619,10 +1697,12 @@ public final class TerminalEmulator {
             case 'M': // "${ESC}M" - reverse index (RI).
                 // http://www.vt100.net/docs/vt100-ug/chapter3.html: "Move the active position to the same horizontal
                 // position on the preceding line. If the active position is at the top margin, a scroll down is performed".
-                if (mCursorRow <= mTopMargin) {
-                    mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, mBottomMargin - (mTopMargin + 1), mLeftMargin, mTopMargin + 1);
-                    blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin);
-                } else {
+                mAboutToAutoWrap = false;
+                if (mCursorRow == mTopMargin) {
+                    if (mCursorCol >= mLeftMargin && mCursorCol < mRightMargin) {
+                        scrollRegionDown(1);
+                    }
+                } else if (mCursorRow > 0) {
                     mCursorRow--;
                 }
                 break;
@@ -1642,6 +1722,8 @@ public final class TerminalEmulator {
             case ']': // OSC
                 mOSCOrDeviceControlArgs.setLength(0);
                 mOSCIsDirectory = false;
+                mOSCIsClipboard = false;
+                mOSCClipboardInvalid = false;
                 mOSCArgsTruncated = false;
                 mOSCArgsInvalidUtf8 = false;
                 continueSequence(ESC_OSC);
@@ -1786,21 +1868,78 @@ public final class TerminalEmulator {
                 break;
             case 'L': // "${CSI}{N}L" - insert ${N} lines (IL).
             {
+                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin || mCursorCol < mLeftMargin || mCursorCol >= mRightMargin) {
+                    break;
+                }
+                mAboutToAutoWrap = false;
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToInsert = Math.min(getArg0(1), linesAfterCursor);
-                int linesToMove = linesAfterCursor - linesToInsert;
-                mScreen.blockCopy(0, mCursorRow, mColumns, linesToMove, 0, mCursorRow + linesToInsert);
-                blockClear(0, mCursorRow, mColumns, linesToInsert);
+                if (linesToInsert > 0) {
+                    int linesToMove = linesAfterCursor - linesToInsert;
+                    if (mLeftMargin == 0 && mRightMargin == mColumns) {
+                        if (mCursorRow > 0) {
+                            mScreen.clearLineWrap(mCursorRow - 1);
+                        } else if (mScreen.getActiveTranscriptRows() > 0) {
+                            mScreen.clearLineWrap(-1);
+                        }
+                        mScreen.moveRows(mCursorRow, linesToMove, mCursorRow + linesToInsert);
+                        if (linesToMove > 0) {
+                            mScreen.clearLineWrap(mBottomMargin - 1);
+                        }
+                        blockClear(0, mCursorRow, mColumns, linesToInsert);
+                    } else {
+                        int width = mRightMargin - mLeftMargin;
+                        if (mCursorRow > 0) {
+                            mScreen.clearMarginWrap(mCursorRow - 1);
+                            if (mLeftMargin == 0) mScreen.clearLineWrap(mCursorRow - 1);
+                        } else if (mLeftMargin == 0 && mScreen.getActiveTranscriptRows() > 0) {
+                            mScreen.clearLineWrap(-1);
+                        }
+                        mScreen.copyMarginRegion(mLeftMargin, mRightMargin, mCursorRow, linesToMove, mCursorRow + linesToInsert);
+                        if (linesToMove > 0) {
+                            mScreen.clearMarginWrap(mBottomMargin - 1);
+                        }
+                        blockClear(mLeftMargin, mCursorRow, width, linesToInsert);
+                    }
+                }
             }
             break;
             case 'M': // "${CSI}${N}M" - delete N lines (DL).
             {
+                if (mCursorRow < mTopMargin || mCursorRow >= mBottomMargin || mCursorCol < mLeftMargin || mCursorCol >= mRightMargin) {
+                    break;
+                }
                 mAboutToAutoWrap = false;
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToDelete = Math.min(getArg0(1), linesAfterCursor);
-                int linesToMove = linesAfterCursor - linesToDelete;
-                mScreen.blockCopy(0, mCursorRow + linesToDelete, mColumns, linesToMove, 0, mCursorRow);
-                blockClear(0, mCursorRow + linesToMove, mColumns, linesToDelete);
+                if (linesToDelete > 0) {
+                    int linesToMove = linesAfterCursor - linesToDelete;
+                    if (mLeftMargin == 0 && mRightMargin == mColumns) {
+                        if (mCursorRow > 0) {
+                            mScreen.clearLineWrap(mCursorRow - 1);
+                        } else if (mScreen.getActiveTranscriptRows() > 0) {
+                            mScreen.clearLineWrap(-1);
+                        }
+                        mScreen.moveRows(mCursorRow + linesToDelete, linesToMove, mCursorRow);
+                        if (linesToMove > 0) {
+                            mScreen.clearLineWrap(mCursorRow + linesToMove - 1);
+                        }
+                        blockClear(0, mCursorRow + linesToMove, mColumns, linesToDelete);
+                    } else {
+                        int width = mRightMargin - mLeftMargin;
+                        if (mCursorRow > 0) {
+                            mScreen.clearMarginWrap(mCursorRow - 1);
+                            if (mLeftMargin == 0) mScreen.clearLineWrap(mCursorRow - 1);
+                        } else if (mLeftMargin == 0 && mScreen.getActiveTranscriptRows() > 0) {
+                            mScreen.clearLineWrap(-1);
+                        }
+                        mScreen.copyMarginRegion(mLeftMargin, mRightMargin, mCursorRow + linesToDelete, linesToMove, mCursorRow);
+                        if (linesToMove > 0) {
+                            mScreen.clearMarginWrap(mCursorRow + linesToMove - 1);
+                        }
+                        blockClear(mLeftMargin, mCursorRow + linesToMove, width, linesToDelete);
+                    }
+                }
             }
             break;
             case 'P': // "${CSI}{N}P" - delete ${N} characters (DCH).
@@ -1820,8 +1959,16 @@ public final class TerminalEmulator {
             break;
             case 'S': { // "${CSI}${N}S" - scroll up ${N} lines (default = 1) (SU).
                 final int linesToScroll = getArg0(1);
-                for (int i = 0; i < linesToScroll; i++)
+                for (int i = 0; i < linesToScroll; i++) {
+                    if (mBottomMargin < mRows) {
+                        if (mLeftMargin == 0 && mRightMargin == mColumns) {
+                            mScreen.clearLineWrap(mBottomMargin - 1);
+                        } else {
+                            mScreen.clearMarginWrap(mBottomMargin - 1);
+                        }
+                    }
                     scrollDownOneLine();
+                }
                 break;
             }
             case 'T':
@@ -1830,11 +1977,7 @@ public final class TerminalEmulator {
                     // http://vt100.net/docs/vt510-rm/SD: "N is the number of lines to move the user window up in page
                     // memory. N new lines appear at the top of the display. N old lines disappear at the bottom of the
                     // display. You cannot pan past the top margin of the current page".
-                    final int linesToScrollArg = getArg0(1);
-                    final int linesBetweenTopAndBottomMargins = mBottomMargin - mTopMargin;
-                    final int linesToScroll = Math.min(linesBetweenTopAndBottomMargins, linesToScrollArg);
-                    mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesBetweenTopAndBottomMargins - linesToScroll, mLeftMargin, mTopMargin + linesToScroll);
-                    blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesToScroll);
+                    scrollRegionDown(getArg0(1));
                 } else {
                     // "${CSI}${func};${startx};${starty};${firstrow};${lastrow}T" - initiate highlight mouse tracking.
                     unimplementedSequence(b);
@@ -1947,8 +2090,14 @@ public final class TerminalEmulator {
             case 's':
                 if (isDecsetInternalBitSet(DECSET_BIT_LEFTRIGHT_MARGIN_MODE)) {
                     // Set left and right margins (DECSLRM - http://www.vt100.net/docs/vt510-rm/DECSLRM).
-                    mLeftMargin = Math.min(getArg0(1) - 1, mColumns - 2);
-                    mRightMargin = Math.max(mLeftMargin + 1, Math.min(getArg1(mColumns), mColumns));
+                    int newLeft = Math.min(getArg0(1) - 1, mColumns - 2);
+                    int newRight = Math.max(newLeft + 1, Math.min(getArg1(mColumns), mColumns));
+                    if (newLeft != mLeftMargin || newRight != mRightMargin) {
+                        mMainBuffer.clearAllMarginWraps();
+                        mAltBuffer.clearAllMarginWraps();
+                    }
+                    mLeftMargin = newLeft;
+                    mRightMargin = newRight;
                     // DECSLRM moves the cursor to column 1, line 1 of the page.
                     setCursorPosition(0, 0);
                 } else {
@@ -2173,6 +2322,11 @@ public final class TerminalEmulator {
 
     /** An Operating System Controls (OSC) Set Text Parameters. May come here from BEL or ST. */
     private void doOscSetTextParameters(String bellOrStringTerminator) {
+        if (mOSCArgsTruncated && !mOSCIsDirectory) {
+            // [moke] An oversized frame is dropped whole; OSC 7 reports its own rejection below.
+            finishSequence();
+            return;
+        }
         int value = -1;
         String textParameter = "";
         // Extract initial $value from initial "$value;..." string.
@@ -2182,7 +2336,13 @@ public final class TerminalEmulator {
                 textParameter = mOSCOrDeviceControlArgs.substring(mOSCArgTokenizerIndex + 1);
                 break;
             } else if (b >= '0' && b <= '9') {
-                value = ((value < 0) ? 0 : value * 10) + (b - '0');
+                int digit = b - '0';
+                if (value > (Integer.MAX_VALUE - digit) / 10) {
+                    // [moke] Reject rather than wrap into another command number.
+                    unknownSequence(b);
+                    return;
+                }
+                value = ((value < 0) ? 0 : value * 10) + digit;
             } else {
                 unknownSequence(b);
                 return;
@@ -2282,15 +2442,14 @@ public final class TerminalEmulator {
                     mSession.onNotification(parts[1], parts.length > 2 ? parts[2] : "");
                 }
                 break;
-            case 52: // Manipulate Selection Data. Skip the optional first selection parameter(s).
-                int startIndex = textParameter.indexOf(";") + 1;
-                try {
-                    String clipboardText = new String(Base64.decode(textParameter.substring(startIndex), 0), StandardCharsets.UTF_8);
-                    mSession.onCopyTextToClipboard(clipboardText);
-                } catch (Exception e) {
-                    Logger.logError(mClient, LOG_TAG, "OSC Manipulate selection, invalid string '" + textParameter + "");
-                }
+            case 52: { // Manipulate Selection Data: "52;<selection>;<base64>".
+                // [moke] Only complete writes reach the client. Queries ("?") are never answered, and empty,
+                // malformed or non-UTF-8 payloads are dropped whole. Payloads are never logged.
+                if (!mOSCIsClipboard || mOSCClipboardInvalid) break;
+                String clipboardText = decodeOsc52Write(textParameter);
+                if (clipboardText != null) mSession.onRemoteCopyTextToClipboard(clipboardText);
                 break;
+            }
             case 104:
                 // "104;$c" → Reset Color Number $c. It is reset to the color specified by the corresponding X
                 // resource. Any number of c parameters may be given. These parameters correspond to the ANSI colors 0-7,
@@ -2331,6 +2490,44 @@ public final class TerminalEmulator {
                 break;
         }
         finishSequence();
+    }
+
+    /** [moke] C0 controls other than BEL and ESC, DEL and C1 controls never belong in an OSC 52 frame. */
+    private static boolean isOsc52IllegalControl(int b) {
+        return (b < 32 && b != 7 && b != 27) || (b >= 127 && b < 160);
+    }
+
+    /** [moke] Text of a complete OSC 52 write, or null when the frame must be dropped. */
+    static String decodeOsc52Write(String textParameter) {
+        int separator = textParameter.indexOf(';');
+        if (separator < 0) return null;
+        for (int i = 0; i < separator; i++) {
+            char c = textParameter.charAt(i);
+            if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) return null;
+        }
+        String data = textParameter.substring(separator + 1);
+        if (data.isEmpty() || data.equals("?")) return null;
+        for (int i = 0; i < data.length(); i++) {
+            char c = data.charAt(i);
+            boolean base64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+            if (!base64) return null;
+        }
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(data);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (bytes.length == 0) return null;
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
     }
 
     private void blockClear(int sx, int sy, int w) {
@@ -2381,15 +2578,72 @@ public final class TerminalEmulator {
         setCursorRowCol(newRow, newCol);
     }
 
+    private void eraseOrFillRowRange(
+        int row,
+        int colStart,
+        int colEnd,
+        int fillChar,
+        long fillStyle,
+        boolean selective,
+        boolean keepVisualAttributes
+    ) {
+        mScreen.eraseOrFillRowRange(row, colStart, colEnd, fillChar, fillStyle, selective, keepVisualAttributes);
+    }
+
+    private void scrollRegionDown(int linesToScrollArg) {
+        final int linesBetweenTopAndBottomMargins = mBottomMargin - mTopMargin;
+        final int linesToScroll = Math.min(linesBetweenTopAndBottomMargins, linesToScrollArg);
+        if (linesToScroll <= 0) return;
+        final int linesToMove = linesBetweenTopAndBottomMargins - linesToScroll;
+        if (mLeftMargin == 0 && mRightMargin == mColumns) {
+            if (mTopMargin > 0) {
+                mScreen.clearLineWrap(mTopMargin - 1);
+            } else if (mScreen.getActiveTranscriptRows() > 0) {
+                mScreen.clearLineWrap(-1);
+            }
+            mScreen.moveRows(mTopMargin, linesToMove, mTopMargin + linesToScroll);
+            if (linesToMove > 0) {
+                mScreen.clearLineWrap(mBottomMargin - 1);
+            }
+            blockClear(0, mTopMargin, mColumns, linesToScroll);
+        } else {
+            if (mTopMargin > 0) {
+                mScreen.clearMarginWrap(mTopMargin - 1);
+                if (mLeftMargin == 0) mScreen.clearLineWrap(mTopMargin - 1);
+            } else if (mLeftMargin == 0 && mScreen.getActiveTranscriptRows() > 0) {
+                mScreen.clearLineWrap(-1);
+            }
+            mScreen.copyMarginRegion(mLeftMargin, mRightMargin, mTopMargin, linesToMove, mTopMargin + linesToScroll);
+            if (linesToMove > 0) {
+                mScreen.clearMarginWrap(mBottomMargin - 1);
+            }
+            blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesToScroll);
+        }
+    }
+
     private void scrollDownOneLine() {
         mScrollCounter++;
         long currentStyle = getStyle();
         if (mLeftMargin != 0 || mRightMargin != mColumns) {
             // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
-            mScreen.blockCopy(mLeftMargin, mTopMargin + 1, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - 1, mLeftMargin, mTopMargin);
+            int linesToMove = mBottomMargin - mTopMargin - 1;
+            if (mTopMargin > 0) {
+                mScreen.clearMarginWrap(mTopMargin - 1);
+                if (mLeftMargin == 0) mScreen.clearLineWrap(mTopMargin - 1);
+            } else if (mLeftMargin == 0 && mScreen.getActiveTranscriptRows() > 0) {
+                mScreen.clearLineWrap(-1);
+            }
+            mScreen.copyMarginRegion(mLeftMargin, mRightMargin, mTopMargin + 1, linesToMove, mTopMargin);
             // .. and blank bottom row between margins:
             mScreen.blockSet(mLeftMargin, mBottomMargin - 1, mRightMargin - mLeftMargin, 1, ' ', currentStyle);
         } else {
+            if (mTopMargin > 0) {
+                if (mScreen.getActiveTranscriptRows() > 0) {
+                    mScreen.clearLineWrap(-1);
+                }
+                mScreen.clearLineWrap(mTopMargin - 1);
+                mScreen.clearLineWrap(mTopMargin);
+            }
             mScreen.scrollDownOneLine(mTopMargin, mBottomMargin, currentStyle);
         }
     }
@@ -2464,24 +2718,20 @@ public final class TerminalEmulator {
         if (b == ';' && mOSCOrDeviceControlArgs.indexOf(";") < 0) {
             // Do not mistake numeric overflow in the legacy command parser for OSC 7.
             mOSCIsDirectory = mOSCOrDeviceControlArgs.toString().matches("0*7");
+            mOSCIsClipboard = mOSCOrDeviceControlArgs.toString().matches("0*52");
         }
-        if (mOSCOrDeviceControlArgs.length() < MAX_OSC_STRING_LENGTH) {
-            // appendCodePoint can add two UTF-16 units at the boundary. Keep legacy OSC handling,
-            // but never forward an oversized or truncated OSC 7 frame as a directory report.
-            if (mOSCOrDeviceControlArgs.length() + Character.charCount(b) > MAX_OSC_STRING_LENGTH) {
+        int limit = mOSCIsClipboard ? MAX_OSC52_STRING_LENGTH : MAX_OSC_STRING_LENGTH;
+        if (mOSCOrDeviceControlArgs.length() < limit) {
+            // appendCodePoint can add two UTF-16 units at the boundary; such a frame is already lossy.
+            if (mOSCOrDeviceControlArgs.length() + Character.charCount(b) > limit) {
                 mOSCArgsTruncated = true;
             }
             mOSCOrDeviceControlArgs.appendCodePoint(b);
-            continueSequence(mEscapeState);
         } else {
             mOSCArgsTruncated = true;
-            if (mOSCIsDirectory) {
-                // Consume the rest of this frame; its tail must not become another report or screen text.
-                continueSequence(mEscapeState);
-            } else {
-                unknownSequence(b);
-            }
         }
+        // [moke] Consume the rest of an oversized frame: its tail must never become screen text.
+        continueSequence(mEscapeState);
     }
 
     private void unimplementedSequence(int b) {
@@ -2651,9 +2901,16 @@ public final class TerminalEmulator {
 
         if (autoWrap) {
             if (cursorInLastColumn && ((mAboutToAutoWrap && displayWidth == 1) || displayWidth == 2)) {
-                boolean skippedLastCol = !mAboutToAutoWrap && displayWidth == 2 && mRightMargin == mColumns;
-                mScreen.setLineWrap(mCursorRow);
-                if (skippedLastCol) mScreen.markWideCharSkippedLastCol(mCursorRow);
+                if (mLeftMargin == 0 && mRightMargin == mColumns) {
+                    boolean skippedLastCol = !mAboutToAutoWrap && displayWidth == 2 && mScreen.isLastColSingleBlank(mCursorRow);
+                    mScreen.setLineWrap(mCursorRow);
+                    if (skippedLastCol) mScreen.markWideCharSkippedLastCol(mCursorRow);
+                } else {
+                    boolean skippedMarginLastCol = !mAboutToAutoWrap && displayWidth == 2
+                        && (mRightMargin - mLeftMargin >= 2)
+                        && mScreen.isColSingleBlank(mCursorRow, mRightMargin - 1);
+                    mScreen.setMarginWrap(mCursorRow, mLeftMargin, mRightMargin, skippedMarginLastCol);
+                }
                 mCursorCol = mLeftMargin;
                 if (mCursorRow + 1 < mBottomMargin) {
                     mCursorRow++;
@@ -2731,6 +2988,7 @@ public final class TerminalEmulator {
 
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
+        mContentVersion++;
         mInputModeGeneration++;
         mMainBuffer.invalidateHistory();
         mAltBuffer.invalidateHistory();
@@ -2744,6 +3002,8 @@ public final class TerminalEmulator {
         mBottomMargin = mRows;
         mRightMargin = mColumns;
         mAboutToAutoWrap = false;
+        mMainBuffer.clearAllMarginWraps();
+        mAltBuffer.clearAllMarginWraps();
         mForeColor = mSavedStateMain.mSavedForeColor = mSavedStateAlt.mSavedForeColor = TextStyle.COLOR_INDEX_FOREGROUND;
         mBackColor = mSavedStateMain.mSavedBackColor = mSavedStateAlt.mSavedBackColor = TextStyle.COLOR_INDEX_BACKGROUND;
         setDefaultTabStops();
@@ -2786,6 +3046,11 @@ public final class TerminalEmulator {
 
     /** If DECSET 2004 is set, prefix paste with "\033[200~" and suffix with "\033[201~". */
     public void paste(String text) {
+        mSession.write(formatPaste(text));
+    }
+
+    /** Keep the bracket markers and payload in a single input submission. */
+    String formatPaste(String text) {
         // First: Always remove escape key and C1 control characters [0x80,0x9F]:
         text = text.replaceAll("(\u001B|[\u0080-\u009F])", "");
         // Second: Replace all newlines (\n) or CRLF (\r\n) with carriage returns (\r).
@@ -2793,9 +3058,7 @@ public final class TerminalEmulator {
 
         // Then: Implement bracketed paste mode if enabled:
         boolean bracketed = isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
-        if (bracketed) mSession.write("\033[200~");
-        mSession.write(text);
-        if (bracketed) mSession.write("\033[201~");
+        return bracketed ? "\033[200~" + text + "\033[201~" : text;
     }
 
     /** http://www.vt100.net/docs/vt510-rm/DECSC */

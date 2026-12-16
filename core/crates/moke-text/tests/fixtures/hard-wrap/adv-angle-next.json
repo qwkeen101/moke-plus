@@ -1,0 +1,43 @@
+{
+ "source": "Constructed: Address at the margin, then a new address in opening punctuation: never joined, both stand alone.",
+ "columns": 40,
+ "height": 5,
+ "stream": "https://example.com/download/v1/abcdefgh\r\n<https://b.example/x>\r\n",
+ "rows": [
+  "-|https://example.com/download/v1/abcdefgh",
+  "-|<https://b.example/x>",
+  "-|",
+  "-|",
+  "-|"
+ ],
+ "links": [
+  {
+   "url": "https://example.com/download/v1/abcdefgh",
+   "inferred": false,
+   "candidates": [],
+   "action": "open",
+   "cells": [
+    [
+     0,
+     0,
+     40
+    ]
+   ],
+   "may_be_cut": true
+  },
+  {
+   "url": "https://b.example/x",
+   "inferred": false,
+   "candidates": [],
+   "action": "open",
+   "cells": [
+    [
+     1,
+     1,
+     20
+    ]
+   ],
+   "needs_confirm": true
+  }
+ ]
+}

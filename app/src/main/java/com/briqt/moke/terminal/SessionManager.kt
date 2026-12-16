@@ -3,10 +3,14 @@ package com.briqt.moke.terminal
 import android.content.Context
 import android.os.SystemClock
 import com.briqt.moke.R
-import com.briqt.moke.data.Host
+import com.briqt.moke.core.uniffi.ReorderList
+import com.briqt.moke.core.uniffi.SessionTitleEntry
+import com.briqt.moke.core.uniffi.commitListOrder
+import com.briqt.moke.data.ConnectionAccess
+import com.briqt.moke.data.HostSummary
 import com.briqt.moke.data.HostStore
 import com.briqt.moke.data.KeyStore
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.NetworkStore
 import com.briqt.moke.data.Route
 import com.briqt.moke.data.SessionPersistence
@@ -16,14 +20,15 @@ import com.briqt.moke.data.StoreResult
 import com.briqt.moke.data.TelnetBackspace
 import com.briqt.moke.data.TelnetCharset
 import com.briqt.moke.data.TmuxTargetStamp
-import com.briqt.moke.data.resolveRoute
+import com.briqt.moke.data.summaries
+import com.briqt.moke.data.resolveRouteSummaries
 import com.briqt.moke.data.storeFailureMessage
 import com.briqt.moke.localized
-import com.briqt.moke.net.NetworkException
 import com.briqt.moke.net.NetworkRecovery
 import com.briqt.moke.net.RecoveryKind
-import com.briqt.moke.net.needsLogin
-import com.briqt.moke.net.recovery
+import com.briqt.moke.terminal.attach.AttachmentInputTracker
+import com.briqt.moke.terminal.attach.AttachmentStatus
+import com.briqt.moke.terminal.attach.AttachmentUploads
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalTransport
 import java.util.UUID
@@ -53,12 +58,12 @@ import kotlinx.coroutines.withContext
 /** The connection and scrollback outlive their currently attached Android view. */
 class TermSession(
     val id: String,
-    val host: Host,
+    val host: HostSummary,
     val controller: TerminalController,
     val session: TerminalSession,
     val transport: TerminalTransport,
-    val jumpHost: Host?,
-    val network: NetworkEntry?,
+    val jumpHost: HostSummary?,
+    val network: NetworkSummary?,
     val scopeKey: TmuxScope,
     val tmuxIntent: TmuxIntent,
     val title: StateFlow<String>,
@@ -73,10 +78,28 @@ class TermSession(
     @Volatile var rememberEpoch: Long = 0L,
     val customPrefix: MutableStateFlow<String?> = MutableStateFlow(null),
     val keepAliveEligible: Boolean = true,
+    /** The host is set to mosh, but this session was opened over SSH because the server has no mosh-server. */
+    val sshInsteadOfMosh: Boolean = false,
 ) {
+    /** Latest batch of files pasted or shared into this session; null when nothing to show. */
+    val attachments = MutableStateFlow<AttachmentStatus?>(null)
+    internal val attachmentInputTracker = AttachmentInputTracker()
+    private val userInputs = AtomicLong()
+    /** Counts the user's own keyboard, extra-key, composer and paste input, never protocol replies. */
+    val userInputCount: Long get() = userInputs.get()
+    fun noteUserInput() { userInputs.incrementAndGet() }
+
+    /** Whether this session's transport is mosh; [host] keeps the saved settings that bind authentication. */
+    val usesMosh: Boolean get() = host.useMosh && !sshInsteadOfMosh
+    /** Protocol label for this session, which may differ from the saved host after an SSH fallback. */
+    val protocol: String get() = if (sshInsteadOfMosh) "SSH" else host.protocol
+
     private val metadata = SessionMetadata(scopeKey, SessionDirectoryTarget(scopeKey, host.host, host.displayName))
     val directory: StateFlow<SessionDirectory?> = metadata.directory
     val oscFileHint: StateFlow<String?> = metadata.oscFileHint
+    init {
+        controller.directoryReportFromTarget = metadata::fromTarget
+    }
     private val automaticPrefixState = MutableStateFlow("")
     private val automaticTitleState = MutableStateFlow(host.displayName)
     val automaticPrefix: StateFlow<String> = automaticPrefixState.asStateFlow()
@@ -94,7 +117,7 @@ class TermSession(
     internal val isClosedByUser: Boolean get() = closedByUser
     internal fun markUserClosed() { closedByUser = true }
     val recovery = MutableStateFlow<NetworkRecovery?>(null)
-    val loginNetwork = MutableStateFlow<NetworkEntry?>(null)
+    val loginNetwork = MutableStateFlow<NetworkSummary?>(null)
     private val telnetCharsetState = MutableStateFlow(host.telnetCharset)
     private val telnetBackspaceState = MutableStateFlow(host.telnetBackspace)
     val telnetCharset: StateFlow<TelnetCharset> = telnetCharsetState.asStateFlow()
@@ -119,7 +142,15 @@ class TermSession(
         state = tmuxState,
         message = problemText,
         observerCapability = { (transport as? TmuxConnection)?.tmuxObserverCapability },
+        onPublished = ::notePaneState,
     )
+
+    /** Tells the terminal which pane directory, if any, a just published tmux state can vouch for. */
+    internal fun notePaneState(state: TmuxUiState = tmuxState.value) {
+        val observed = state.currentPane?.takeIf { it.binding.scope == scopeKey }
+        attachmentInputTracker.observe(observed)
+        controller.notePanePublished(TerminalDirectory.usablePaneKey(observed), observed?.generation ?: 0L)
+    }
 
     fun setCustomTitle(title: String?) { customTitle.value = SessionTitlePolicy.userValue(title) }
     fun setCustomPrefix(prefix: String?) { customPrefix.value = SessionTitlePolicy.userValue(prefix) }
@@ -150,7 +181,7 @@ class TermSession(
         val pane = tmux.currentPane?.takeIf { alive.value && it.binding.scope == scopeKey }
         val fallback = SessionTitlePolicy.fallback(host.displayName, directory.value)
         baseTitleState.value = fallback
-        automaticTitleState.value = SessionTitlePolicy.automaticTitle(host.useMosh, pane?.pane?.title, title.value, fallback)
+        automaticTitleState.value = SessionTitlePolicy.automaticTitle(usesMosh, pane?.pane?.title, title.value, fallback)
     }
     internal fun updateDisplayTitle(title: String) { displayTitleState.value = title }
 
@@ -177,12 +208,20 @@ class SessionManager(
     private val scripts by lazy { TmuxScripts.load(appContext) }
     private val titleJobs = ConcurrentHashMap<String, Job>()
     private val networkEpochs = ConcurrentHashMap<String, AtomicLong>()
+    internal val connectionAccess = ConnectionAccess(hostStore, networkStore, keyStore, storeMutex, ::networkEpoch)
+    val attachmentUploads = AttachmentUploads(appContext, scope) { get(it.id) === it }
+
+    /**
+     * moke plus「粘贴图片为路径」：关掉后粘贴图片、文件不再上传，只按文本粘贴（与上游加附件之前一样）。
+     * 「图片」键、文本输入里的图片按钮、分享进来的文件不受影响。由 ViewModel 按设置同步。
+     */
+    @Volatile var pasteUploadsEnabled: Boolean = true
     private val choiceTickets = TmuxChoiceTickets()
     val tmuxMemoryMutex: Mutex get() = storeMutex
     private val trackerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val tmuxJobs = ConcurrentHashMap<String, Job>()
     // Decode one snapshot for all live sessions. A later session starts with fresh store values.
-    private val configurations = combine(hostStore.state, networkStore.state, keyStore.state, ::Triple)
+    private val configurations = combine(hostStore.summaries, networkStore.summaries, keyStore.summaries, ::Triple)
         .shareIn(trackerScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
     private val scrollSetup = settingsStore.tmuxScrollSetup
         .shareIn(trackerScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
@@ -190,9 +229,9 @@ class SessionManager(
     val sessions: StateFlow<List<TermSession>> = _sessions.asStateFlow()
 
     fun open(
-        host: Host,
-        jumpHost: Host? = null,
-        network: NetworkEntry? = null,
+        host: HostSummary,
+        jumpHost: HostSummary? = null,
+        network: NetworkSummary? = null,
         refusal: String? = null,
         carryFrom: TermSession? = null,
         startupCommand: String? = null,
@@ -200,13 +239,17 @@ class SessionManager(
         rememberEpoch: Long = 0L,
         observeTmux: Boolean = false,
         ephemeral: Boolean = false,
+        suppressLogin: Boolean = false,
+        sshInsteadOfMosh: Boolean = false,
     ): TermSession {
+        val fallbackToSsh = sshInsteadOfMosh && host.useMosh && !host.isTelnet
+        val mosh = host.useMosh && !fallbackToSsh
         val id = UUID.randomUUID().toString()
         val nonce = id.replace("-", "")
         val actualIntent = if (refusal == null) tmuxIntent else TmuxIntent.None
         val command = if (refusal != null) null else startupCommand ?: when (actualIntent) {
-            is TmuxIntent.Open -> TmuxRemote.open(actualIntent.target, actualIntent.takeOver)
-            is TmuxIntent.Restore -> TmuxRemote.restore(actualIntent.name, socketPath = actualIntent.socketPath)
+            is TmuxIntent.Open -> TmuxRemote.open(actualIntent.target, actualIntent.takeOver, clipboardOverride = mosh)
+            is TmuxIntent.Restore -> TmuxRemote.restore(actualIntent.name, socketPath = actualIntent.socketPath, clipboardOverride = mosh)
             TmuxIntent.None -> null
         }
         val scopeKey = TmuxScope(TmuxTargetStamp.of(host, jumpHost, network), id, networkEpoch(network?.id))
@@ -249,36 +292,36 @@ class SessionManager(
             onTitle = { if (alive.value) title.value = it.orEmpty() },
             onDirectory = { created?.onDirectory(it) },
         )
-        val onNetworkError: (NetworkException) -> Unit = { error ->
+        val onRecovery: (NetworkRecovery) -> Unit = { recovery ->
             created?.let {
-                it.recovery.value = error.recovery
-                it.loginNetwork.value = error.network.takeIf { error.needsLogin }
+                it.recovery.value = recovery
+                it.loginNetwork.value = recovery.network.takeIf { recovery.kind == RecoveryKind.LOGIN_NETWORK }
             }
         }
-        val observer = nonce.takeIf { !host.isTelnet && (host.useMosh || actualIntent != TmuxIntent.None || observeTmux) }
+        val observer = nonce.takeIf { !host.isTelnet && (mosh || actualIntent != TmuxIntent.None || observeTmux) }
         val transport = when {
             refusal != null -> RefusedTransport(refusal)
             host.isTelnet -> TelnetTransport(
                 host = host, context = appContext, jumpHost = jumpHost, network = network,
-                onNetworkError = onNetworkError,
+                expectedEpoch = scopeKey.networkEpoch, access = connectionAccess, suppressLogin = suppressLogin, onRecovery = onRecovery,
             )
-            host.useMosh -> MoshTransport(
-                host, appContext, jumpHost, command, network, onNetworkError,
-                observerNonce = observer, tmuxScripts = scripts,
+            mosh -> MoshTransport(
+                host, appContext, jumpHost, command, network, onRecovery,
+                expectedEpoch = scopeKey.networkEpoch, access = connectionAccess, suppressLogin = suppressLogin, observerNonce = observer, tmuxScripts = scripts,
             )
             else -> SshTransport(
                 host = host, context = appContext, jumpHost = jumpHost, network = network,
-                onNetworkError = onNetworkError, startupCommand = command,
+                expectedEpoch = scopeKey.networkEpoch, access = connectionAccess, suppressLogin = suppressLogin, onRecovery = onRecovery, startupCommand = command,
                 observerNonce = observer, tmuxScripts = scripts, observeDefaultShell = observeTmux,
             )
         }
         val session = TerminalSession(transport, 2000, controller)
         // mosh 只同步屏幕：留在主屏，让画过的内容沉进本地历史，滑动才看得到（见 setMokeIgnoreAltScreen）。
-        if (host.useMosh) session.setMokeIgnoreAltScreen(true)
+        if (mosh) session.setMokeIgnoreAltScreen(true)
         val ts = TermSession(
             id = id, host = host, controller = controller, session = session, transport = transport,
             jumpHost = jumpHost, network = network,
-            scopeKey = scopeKey,
+            scopeKey = scopeKey, sshInsteadOfMosh = fallbackToSsh,
             tmuxIntent = actualIntent, title = title.asStateFlow(), baseTitleState = MutableStateFlow(base),
             customTitle = custom, displayTitleState = display, alive = alive.asStateFlow(),
             startedAt = System.currentTimeMillis(), scripts = scripts,
@@ -313,6 +356,9 @@ class SessionManager(
             is TelnetTransport -> transport.onEstablished = onUp
         }
         controller.onAlert = { text, body -> TerminalAlerts.post(appContext, ts.id, ts.displayTitle.value, text, body) }
+        controller.isForegroundVisible = { TerminalAlerts.appVisible && TerminalAlerts.visibleSessionId == ts.id }
+        controller.canUploadAttachments = { pasteUploadsEnabled && attachmentUploads.canUpload(ts) }
+        controller.onAttachments = { uris, announced -> attachmentUploads.offer(ts, uris, announced) }
         controller.onActivity = { ts.lastActivityAt = System.currentTimeMillis() }
         _sessions.update { it + ts }
         trackTmux(ts)
@@ -330,26 +376,36 @@ class SessionManager(
         ts.scopeKey, route, networkEpoch((route as? Route.Ok)?.network?.id),
     )
 
+    internal fun keepsSshFallback(ts: TermSession, route: Route): Boolean = TmuxLaunchPolicy.keepsSshFallback(
+        ts.sshInsteadOfMosh, ts.scopeKey, route, networkEpoch((route as? Route.Ok)?.network?.id),
+    )
+
+    internal fun previewRoute(ts: TermSession, route: Route): Route.Ok? =
+        (route as? Route.Ok)?.takeIf {
+            get(ts.id) === ts && !ts.host.isTelnet && ts.transport !is RefusedTransport && routeMatches(ts, it)
+        }
+
     internal fun updateTmuxRoute(ts: TermSession, route: Route) {
         val matches = routeMatches(ts, route)
         ts.tmuxState.update { old ->
-            val observesTarget = ts.host.useMosh || ts.host.persistence == SessionPersistence.TMUX ||
+            val observesTarget = ts.usesMosh || ts.host.persistence == SessionPersistence.TMUX ||
                 ts.tmuxIntent != TmuxIntent.None || old.snapshot != null || old.lastBinding != null
             old.copy(
                 targetChanged = old.targetChanged || (!matches && observesTarget && ts.transport !is RefusedTransport),
                 canStartNewConnection = matches && !old.targetChanged && get(ts.id) === ts,
             )
         }
+        ts.notePaneState()
     }
 
     internal suspend fun storedRouteOf(hostId: String): Route = withContext(Dispatchers.IO) {
-        resolveRoute(hostId, hostStore.state.first(), networkStore.state.first(), keyStore.state.first())
+        resolveRouteSummaries(hostId, hostStore.summaries.first(), networkStore.summaries.first(), keyStore.summaries.first())
     }
 
     private fun trackTmux(ts: TermSession) {
         tmuxJobs[ts.id] = trackerScope.launch {
             val tracker = SessionTmuxTracker(ts.scopeKey) { state, binding -> setupScroll(ts, state, binding) }
-            val routeFlow = configurations.map { (hosts, networks, keys) -> resolveRoute(ts.host.id, hosts, networks, keys) }
+            val routeFlow = configurations.map { (hosts, networks, keys) -> resolveRouteSummaries(ts.host.id, hosts, networks, keys) }
             combine(ts.tmuxState, routeFlow, scrollSetup, ::Triple).collect { (state, route, setup) ->
                 if (get(ts.id) !== ts) return@collect
                 updateTmuxRoute(ts, route)
@@ -408,15 +464,16 @@ class SessionManager(
     fun openTmux(
         source: TermSession,
         target: TmuxSessionRef,
-        jumpHost: Host? = null,
-        network: NetworkEntry? = null,
+        jumpHost: HostSummary? = null,
+        network: NetworkSummary? = null,
         refusal: String? = null,
         detachOthers: Boolean = false,
-        host: Host = source.host,
+        host: HostSummary = source.host,
         rememberEpoch: Long = 0L,
     ): TermSession = open(
         host = host, jumpHost = jumpHost, network = network, refusal = refusal,
         tmuxIntent = TmuxIntent.Open(target, detachOthers), rememberEpoch = rememberEpoch,
+        sshInsteadOfMosh = source.sshInsteadOfMosh,
     ).also { it.negotiatedTerm.value = source.negotiatedTerm.value }
 
     /** Only metadata for the exact witnessed incarnation may be shared between local clients. */
@@ -442,6 +499,7 @@ class SessionManager(
         affected.forEach { session ->
             choiceTickets.invalidate(session.host.id, session.rememberEpoch)
             session.tmuxState.update { it.copy(targetChanged = true, canStartNewConnection = false) }
+            session.notePaneState()
             // A not-yet-established transport owns no old live terminal to preserve. Stop it now:
             // otherwise a delayed View measurement could bootstrap its old intent on a new identity.
             if (!session.dataReady.value) close(session.id)
@@ -450,31 +508,21 @@ class SessionManager(
 
     private fun refreshDisplayTitles() {
         val list = _sessions.value
-        val counts = list.groupingBy {
-            it.scopeKey.targetStamp to (SessionTitlePolicy.userValue(it.customTitle.value) ?: it.automaticTitle.value)
-        }.eachCount()
-        list.forEach { item ->
-            item.updateDisplayTitle(SessionTitlePolicy.display(item.customPrefix.value, item.customTitle.value,
-                item.automaticPrefix.value, item.automaticTitle.value, item.copyMark,
-                (counts[item.scopeKey.targetStamp to item.automaticTitle.value] ?: 0) > 1))
-        }
+        val titles = SessionTitlePolicy.displayTitles(list.map {
+            SessionTitleEntry(it.scopeKey.targetStamp, it.customPrefix.value, it.customTitle.value,
+                it.automaticPrefix.value, it.automaticTitle.value, it.copyMark)
+        })
+        list.zip(titles).forEach { (item, title) -> item.updateDisplayTitle(title) }
     }
 
-    private fun nextCopyMark(hostId: String): String {
-        val used = _sessions.value.filter { it.host.id == hostId }
-            .mapNotNull { it.copyMark?.removeSurrounding("(", ")")?.toIntOrNull() }.toSet()
-        var number = 2
-        while (number in used) number++
-        return "($number)"
-    }
+    private fun nextCopyMark(hostId: String): String =
+        SessionTitlePolicy.nextCopyMark(_sessions.value.filter { it.host.id == hostId }.map { it.copyMark })
 
     fun get(id: String): TermSession? = _sessions.value.firstOrNull { it.id == id }
 
     fun reorder(orderedIds: List<String>) {
         _sessions.update { list ->
-            val byId = list.associateBy { it.id }
-            (orderedIds.mapNotNull(byId::get) + list.filterNot { it.id in orderedIds })
-                .takeIf { it.size == list.size } ?: list
+            commitListOrder(ReorderList.SESSIONS, list.map { it.id }, orderedIds).map { list[it.toInt()] }
         }
     }
 
@@ -487,6 +535,9 @@ class SessionManager(
         titleJobs.remove(id)?.cancel()
         session.forwards?.let { scope.launch(Dispatchers.IO) { it.stopAll() } }
         session.controller.onAlert = null
+        session.controller.isForegroundVisible = { false }
+        session.controller.onAttachments = null
+        attachmentUploads.forget(id)
         TerminalAlerts.cancel(appContext, id)
         runCatching { session.session.finishIfRunning() }
         _sessions.update { list -> list.filterNot { it.id == id } }

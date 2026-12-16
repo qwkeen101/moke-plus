@@ -61,7 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.briqt.moke.R
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.ui.theme.MokeDimens
 import com.briqt.moke.ui.theme.MokeMono
@@ -81,7 +81,7 @@ fun AboutScreen(
     updateInfo: UpdateInfo? = null,
     includePrerelease: Boolean = false,
     onIncludePrerelease: (Boolean) -> Unit = {},
-    networks: List<NetworkEntry> = emptyList(),
+    networks: List<NetworkSummary> = emptyList(),
     updateNetworkId: String = "",
     onUpdateNetworkId: (String) -> Unit = {},
     updateDownload: UpdateDownloadState = UpdateDownloadState.Idle,
@@ -422,7 +422,7 @@ private fun UpdateProgressCard(
 
 @Composable
 private fun UpdateNetworkPickerDialog(
-    proxies: List<NetworkEntry>,
+    proxies: List<NetworkSummary>,
     selectedId: String,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,

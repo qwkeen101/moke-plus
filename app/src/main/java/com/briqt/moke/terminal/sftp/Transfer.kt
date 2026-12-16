@@ -1,5 +1,6 @@
 package com.briqt.moke.terminal.sftp
 
+import com.briqt.moke.core.uniffi.TransferSource
 import org.json.JSONObject
 import java.util.UUID
 
@@ -43,7 +44,12 @@ data class TransferTask(
     /** 上次看到的远端大小/修改时间：续传前用来判断远端文件是否还是同一个。 */
     val remoteSize: Long = -1,
     val remoteMtime: Long = -1,
-    /** 本地目标是否支持追加写（部分 DocumentsProvider 不支持 "wa"）；false=只能整传。 */
+    /** Only snapshots taken on an opened source are eligible for resume. */
+    val sourceVerified: Boolean = false,
+    val remoteUid: UInt? = null,
+    val remoteGid: UInt? = null,
+    /** A one-use restart request, never persisted. */
+    val restartId: Long? = null,
     val appendSupported: Boolean = true,
     val createdAt: Long = 0L,
     val destination: UploadDestination? = null,
@@ -54,7 +60,7 @@ data class TransferTask(
     val fraction: Float? get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
 
     fun toJson(): JSONObject = JSONObject().apply {
-        destination?.let { put("destination", it.toJson()) }
+        destination?.takeIf { it.persistable }?.let { put("destination", it.toJson()) }
         put("id", id)
         put("hostId", hostId)
         put("hostLabel", hostLabel)
@@ -69,13 +75,16 @@ data class TransferTask(
         put("error", error)
         put("remoteSize", remoteSize)
         put("remoteMtime", remoteMtime)
+        put("sourceVerified", sourceVerified)
+        remoteUid?.let { put("remoteUid", it.toLong()) }
+        remoteGid?.let { put("remoteGid", it.toLong()) }
         put("appendSupported", appendSupported)
         put("createdAt", createdAt)
     }
 
     companion object {
         fun fromJson(o: JSONObject) = TransferTask(
-            destination = o.optJSONObject("destination")?.let(UploadDestination::fromJson),
+            destination = o.optJSONObject("destination")?.let(UploadDestination::fromJson)?.takeIf { it.persistable },
             id = o.optString("id", UUID.randomUUID().toString()),
             hostId = o.optString("hostId", ""),
             hostLabel = o.optString("hostLabel", ""),
@@ -92,34 +101,16 @@ data class TransferTask(
             error = o.optString("error", ""),
             remoteSize = o.optLong("remoteSize", -1),
             remoteMtime = o.optLong("remoteMtime", -1),
+            sourceVerified = o.optBoolean("sourceVerified", false),
+            remoteUid = if (o.has("remoteUid")) o.get("remoteUid").toString().toUInt() else null,
+            remoteGid = if (o.has("remoteGid")) o.get("remoteGid").toString().toUInt() else null,
             appendSupported = o.optBoolean("appendSupported", true),
             createdAt = o.optLong("createdAt", 0L),
         )
-
-        /**
-         * 能不能从 [task] 的断点续下去：远端必须还是同一个文件。
-         *
-         * 大小或 mtime 任一不符 = 远端被改过，续传只会拼出一个损坏文件 → 从 0 重来。
-         * 已完成字节大于当前远端大小同理（远端被截短）。本地不支持追加写时也只能重来。
-         */
-        fun canResume(task: TransferTask, current: RemoteStat?): Boolean {
-            if (task.done <= 0L) return false
-            if (!task.appendSupported) return false
-            if (current == null || current.isDir) return false
-            if (task.remoteSize >= 0 && current.size != task.remoteSize) return false
-            if (task.remoteMtime >= 0 && current.mtime != task.remoteMtime) return false
-            return task.done < current.size
-        }
-
-        /**
-         * 上传续传的判定：远端已有的字节数必须**正好等于**我们记录的已传量。
-         * 少了说明写入没落盘，多了说明有别人在写同一个文件——两种情况都从 0 重来。
-         */
-        fun canResumeUpload(task: TransferTask, remoteExisting: Long, localSize: Long): Boolean {
-            if (task.done <= 0L) return false
-            if (remoteExisting != task.done) return false
-            if (localSize >= 0 && task.total >= 0 && localSize != task.total) return false
-            return task.total < 0 || task.done < task.total
-        }
     }
 }
+
+internal fun Long.knownLength(): Long? = takeIf { it >= 0 }
+
+internal fun TransferTask.downloadSource(): TransferSource? = if (!sourceVerified) null else
+    TransferSource(remotePath, remoteSize.knownLength(), remoteMtime.knownLength(), remoteUid, remoteGid)

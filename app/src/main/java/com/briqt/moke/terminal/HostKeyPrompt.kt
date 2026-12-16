@@ -4,8 +4,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -15,12 +15,9 @@ import kotlin.concurrent.withLock
  * TOFU 的安全性全押在"第一次连的是真主机"这一刻：那时若被中间人截住，假指纹一入库，之后
  * 每次校验都只会稳稳地确认那把假密钥。所以默认要把指纹摆到用户面前问一次。
  *
- * 校验发生在**连接线程**里（sshj 的 `HostKeyVerifier.verify` 要同步返回 true/false），而回答
- * 只能来自 UI 线程，所以 [ask] 阻塞等待。四条约束：
+ * 连接线程通过 [ask] 等待 UI 答复。
  *
- * - **同一台主机只问一次**：mosh 主机一次连接会同时开引导连接与 tmux 控制连接，两条都撞上未知
- *   密钥。它们必须共用一次弹窗和同一个答案——否则用户要为同一台主机点两次，而排在后面那条
- *   还会因为等待超过 sshj 的握手超时而失败。
+ * - **同一台主机只问一次**：并发连接遇到相同的未知主机密钥时，共用一次弹窗和同一个答案。
  * - **一次只显示一个弹窗**：不同主机同时首连时排队。
  * - **一定有结果**：超时（[TIMEOUT_MS]）按拒绝处理，绝不把连接线程永久挂住。
  * - **不放行未确认的密钥**：进程被杀、页面销毁、超时都落在"拒绝"这一侧。
@@ -41,10 +38,8 @@ object HostKeyPrompt {
     )
 
     private class Pending(val request: Request) {
-        val done = CountDownLatch(1)
-
-        @Volatile
-        var trusted = false
+        var waiters = 0
+        var trusted: Boolean? = null
     }
 
     private val _pending = MutableStateFlow<Request?>(null)
@@ -60,71 +55,104 @@ object HostKeyPrompt {
     var autoTrust: Boolean = false
 
     private val lock = ReentrantLock()
-    private val slotFree = lock.newCondition()
+    private val changed = lock.newCondition()
     private var current: Pending? = null
 
-    /** 弹一次确认并阻塞等待。返回 true=用户点了信任。 */
-    fun ask(target: String, fingerprint: String, keyType: String): Boolean {
-        val deadline = System.currentTimeMillis() + TIMEOUT_MS
-        var pending: Pending? = null
-        lock.withLock {
-            while (pending == null) {
-                val active = current
-                when {
-                    // 同一台主机、同一把密钥 → 搭同一次弹窗的车，拿同一个答案。
-                    active != null &&
-                        active.request.target == target &&
-                        active.request.fingerprint == fingerprint -> pending = active
-                    active == null -> {
-                        val fresh = Pending(Request(UUID.randomUUID().toString(), target, fingerprint, keyType))
-                        current = fresh
-                        _pending.value = fresh.request
-                        pending = fresh
-                    }
-                    // 别的主机正在问：等它结束再排我的。
-                    else -> {
-                        val wait = deadline - System.currentTimeMillis()
-                        if (wait <= 0 || !slotFree.await(wait, TimeUnit.MILLISECONDS)) return false
-                    }
-                }
+    /** Outcome of [ask]. Close an approval once the caller has committed the key (or given up). */
+    sealed interface Answer {
+        data object Rejected : Answer
+
+        /** Another connection filled the record before this prompt was shown: decide again. */
+        data object Superseded : Answer
+
+        class Approved internal constructor(private val release: () -> Unit) : Answer, AutoCloseable {
+            private val done = AtomicBoolean()
+            override fun close() {
+                if (done.compareAndSet(false, true)) release()
             }
         }
-        val waiting = pending ?: return false
-
-        val left = deadline - System.currentTimeMillis()
-        val answered = try {
-            left > 0 && waiting.done.await(left, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-        // 取不到答案（超时/UI 没了）一律当拒绝：宁可这次连不上，也不要静默信任一把没人看过的密钥。
-        if (!answered) {
-            finish(waiting, trusted = false)
-            return false
-        }
-        return waiting.trusted
     }
 
-    /** UI 回答。[id] 与当前请求不一致时忽略（过期弹窗）。 */
+    /**
+     * Wait for the user's answer. After an approval the target stays reserved until every approved
+     * waiter has closed its [Answer.Approved], so a queued request with a different key cannot be
+     * shown as a first use before the approved key is committed. [stillFirstUse] is checked right
+     * before a new prompt is shown. One cancelled handshake leaves the prompt to other waiters.
+     */
+    fun ask(
+        target: String,
+        fingerprint: String,
+        keyType: String,
+        owner: TailscaleSshAuth.Owner? = null,
+        stillFirstUse: () -> Boolean = { true },
+    ): Answer {
+        var cancelled = false
+        val release = owner?.onCancel {
+            lock.withLock {
+                cancelled = true
+                changed.signalAll()
+            }
+        }
+        try {
+            lock.withLock {
+                var left = TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS)
+                while (!cancelled && left > 0) {
+                    val active = current
+                    if (active != null && (active.request.target != target || active.request.fingerprint != fingerprint)) {
+                        left = changed.awaitNanos(left)
+                        continue
+                    }
+                    val pending = active ?: run {
+                        if (!stillFirstUse()) return Answer.Superseded
+                        Pending(Request(UUID.randomUUID().toString(), target, fingerprint, keyType)).also {
+                            current = it
+                            _pending.value = it.request
+                        }
+                    }
+                    pending.waiters++
+                    var approved = false
+                    try {
+                        while (!cancelled && pending.trusted == null && left > 0) left = changed.awaitNanos(left)
+                        if (cancelled || pending.trusted != true) return Answer.Rejected
+                        approved = true
+                        return Answer.Approved { lock.withLock { leaveLocked(pending) } }
+                    } finally {
+                        if (!approved) leaveLocked(pending)
+                    }
+                }
+                return Answer.Rejected
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return Answer.Rejected
+        } finally {
+            release?.invoke()
+        }
+    }
+
+    private fun leaveLocked(pending: Pending) {
+        pending.waiters--
+        if (pending.waiters == 0 && current === pending) clearLocked()
+    }
+
+    /** UI 回答。[id] 与当前请求不一致或已回答过时忽略（过期或重复的点击）。 */
     fun resolve(id: String, trusted: Boolean) {
-        val pending = lock.withLock { current?.takeIf { it.request.id == id } } ?: return
-        finish(pending, trusted)
+        lock.withLock {
+            val pending = current?.takeIf { it.request.id == id && it.trusted == null } ?: return
+            pending.trusted = trusted
+            // The dialog closes now; the target stays reserved until the waiters have committed.
+            _pending.value = null
+            changed.signalAll()
+        }
     }
 
     /** 弹窗被取消（返回键 / 页面销毁）等同于拒绝。 */
     fun dismiss(id: String) = resolve(id, false)
 
-    private fun finish(pending: Pending, trusted: Boolean) {
-        lock.withLock {
-            if (current === pending) {
-                current = null
-                _pending.compareAndSet(pending.request, null)
-                slotFree.signalAll()
-            }
-        }
-        pending.trusted = trusted
-        pending.done.countDown()
+    private fun clearLocked() {
+        current = null
+        _pending.value = null
+        changed.signalAll()
     }
 
     private const val TIMEOUT_MS = 120_000L

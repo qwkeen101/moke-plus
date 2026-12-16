@@ -30,7 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.briqt.moke.R
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.Subscription
 import com.briqt.moke.data.SubscriptionUsage
@@ -47,9 +47,9 @@ import java.util.Date
  */
 @Composable
 internal fun NetworkBackupSection(
-    primary: NetworkEntry,
+    primary: NetworkSummary,
     backupId: String,
-    networks: List<NetworkEntry>,
+    networks: List<NetworkSummary>,
     preferFaster: Boolean,
     latency: Map<String, NodeLatency>,
     subscriptions: List<Subscription>,
@@ -58,7 +58,7 @@ internal fun NetworkBackupSection(
     onBackup: (String) -> Unit,
     onSwap: () -> Unit,
     onPreferFaster: (Boolean) -> Unit,
-    onTestLatency: (List<NetworkEntry>) -> Unit,
+    onTestLatency: (List<NetworkSummary>) -> Unit,
 ) {
     val candidates = networks.filter { it.kind == NetworkKind.PROXY && it.id != primary.id }
     val backup = candidates.firstOrNull { it.id == backupId }
@@ -109,7 +109,7 @@ internal fun NetworkBackupSection(
 
 /** 一行：序号徽标（① 主用实心、② 备用描边）、名称、测速按钮（节点才有）。 */
 @Composable
-private fun RankedNetworkRow(rank: Int, entry: NetworkEntry, latency: NodeLatency?, enabled: Boolean, onTest: () -> Unit) {
+private fun RankedNetworkRow(rank: Int, entry: NetworkSummary, latency: NodeLatency?, enabled: Boolean, onTest: () -> Unit) {
     val first = rank == 1
     Row(modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         val color = if (first) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant

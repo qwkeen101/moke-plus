@@ -1,0 +1,409 @@
+// Copyright (C) 2026 briqt
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <ghostty/vt.h>
+#include <stdlib.h>
+
+enum { QUERY_PREFIX_CAP = 256 };
+
+// Keep the upstream tagged unions and type-dependent getters on the C side.
+typedef void (*Emit)(void *, unsigned, const uint8_t *, size_t);
+typedef struct {
+    GhosttyTerminal term;
+    GhosttyRenderState render;
+    GhosttyRenderStateRowIterator iterator;
+    GhosttyTrackedGridRef top;
+    GhosttySizeReportSize size;
+    Emit emit;
+    bool primary_query;
+    bool primary_only;
+    void *sink; // Borrowed only for the duration of a mutating call.
+} Vt;
+
+static void reply(GhosttyTerminal t, void *data, const uint8_t *p, size_t n) {
+    (void)t;
+    Vt *v = data;
+    if (v->sink) v->emit(v->sink, v->primary_query ? 4 : 0, p, n);
+}
+
+static void bell(GhosttyTerminal t, void *data) {
+    (void)t;
+    Vt *v = data;
+    if (v->sink) v->emit(v->sink, 1, NULL, 0);
+}
+
+static void title(GhosttyTerminal t, void *data) {
+    Vt *v = data;
+    GhosttyString s;
+    if (v->sink && !ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_TITLE, &s))
+        v->emit(v->sink, 2, s.ptr, s.len);
+}
+
+static void reset(GhosttyTerminal t, void *data) {
+    (void)t;
+    Vt *v = data;
+    if (v->sink) v->emit(v->sink, 3, NULL, 0);
+}
+
+static bool size_report(GhosttyTerminal t, void *data, GhosttySizeReportSize *out) {
+    (void)t;
+    *out = ((Vt *)data)->size;
+    return true;
+}
+
+void vt_free(Vt *v) {
+    if (!v) return;
+    if (v->top) ghostty_tracked_grid_ref_free(v->top);
+    ghostty_render_state_row_iterator_free(v->iterator);
+    ghostty_render_state_free(v->render);
+    ghostty_terminal_free(v->term);
+    free(v);
+}
+
+#define SET(k, val) ghostty_terminal_set(v->term, GHOSTTY_TERMINAL_OPT_##k, val)
+#define GET(k, ptr) ghostty_terminal_get(v->term, GHOSTTY_TERMINAL_DATA_##k, ptr)
+
+Vt *vt_new(uint16_t cols, uint16_t rows, size_t history, Emit emit) {
+    Vt *v = calloc(1, sizeof(*v));
+    if (!v) return NULL;
+    v->emit = emit;
+    size_t prefix_cap = QUERY_PREFIX_CAP;
+    size_t bytes = history ? SIZE_MAX : 0;
+    GhosttyTerminalModeConfig cluster = {GHOSTTY_MODE_GRAPHEME_CLUSTER, false};
+    GhosttyTerminalModeConfig scroll = {GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, false};
+    GhosttyColorRgb light = {255,255,255}, dark = {0,0,0};
+    if (ghostty_terminal_new(NULL, &v->term, cols, rows) ||
+        ghostty_render_state_new(NULL, &v->render) ||
+        ghostty_render_state_row_iterator_new(NULL, &v->iterator) ||
+        SET(CONTINUATION_MAX_BYTES, &prefix_cap) ||
+        SET(USERDATA, v) || SET(WRITE_PTY, reply) || SET(BELL, bell) ||
+        SET(TITLE_CHANGED, title) || SET(RESET, reset) || SET(SIZE, size_report) ||
+        SET(SCROLLBACK_MAX_LINES, &history) || SET(SCROLLBACK_MAX_BYTES, &bytes) ||
+        SET(COLOR_FOREGROUND, &light) || SET(COLOR_BACKGROUND, &dark) ||
+        SET(COLOR_CURSOR, &light) || SET(MODE_DEFAULT, &scroll) || SET(MODE_DEFAULT, &cluster)) {
+        vt_free(v);
+        return NULL;
+    }
+    return v;
+}
+
+bool vt_limit(Vt *v, size_t history) {
+    size_t bytes = history ? SIZE_MAX : 0;
+    return !SET(SCROLLBACK_MAX_LINES, &history) && !SET(SCROLLBACK_MAX_BYTES, &bytes);
+}
+
+bool vt_resize(Vt *v, void *sink, uint16_t cols, uint16_t rows, uint32_t w, uint32_t h) {
+    v->size = (GhosttySizeReportSize){rows, cols, w, h};
+    v->sink = sink;
+    GhosttyResult rc = ghostty_terminal_resize(v->term, cols, rows, w, h);
+    v->sink = NULL;
+    return rc == GHOSTTY_SUCCESS;
+}
+
+// ESC Z and primary CSI queries produce identical reports. Only mark a
+// recognized CSI final with an omitted or zero first parameter.
+static bool primary_query(Vt *v) {
+    uint8_t seq[QUERY_PREFIX_CAP];
+    size_t len;
+    if (ghostty_terminal_continuation_buf(v->term, seq, sizeof(seq), &len) ||
+        len < 2 || seq[0] != 0x1b || seq[1] != '[') return false;
+    for (size_t i = 2; i < len && seq[i] != ';'; i++) {
+        if (seq[i] >= 0x20 && seq[i] != 0x7f && seq[i] != '0') return false;
+    }
+    return true;
+}
+
+void vt_complete(Vt *v, void *sink, const uint8_t *p, size_t n) {
+    v->sink = sink;
+    ghostty_terminal_vt_write(v->term, p, n);
+    v->sink = NULL;
+}
+
+void vt_primary_only(Vt *v, bool enabled) {
+    v->primary_only = enabled;
+}
+
+// A screen-synchronizing transport keeps its local history on the primary
+// grid. Remove only the switch parameters, preserving other mode changes.
+static bool filter_screen_switch(Vt *v, void *sink, uint8_t final) {
+    uint8_t seq[QUERY_PREFIX_CAP];
+    size_t len;
+    if (ghostty_terminal_continuation_buf(v->term, seq, sizeof(seq), &len) ||
+        len < 4 || seq[0] != 27 || seq[1] != '[' || seq[2] != '?') return false;
+    uint8_t kept[QUERY_PREFIX_CAP + 2] = {24, 27, '[', '?'};
+    size_t count = 4;
+    bool removed = false;
+    for (size_t i = 3; i < len;) {
+        size_t start = i;
+        unsigned mode = 0;
+        while (i < len && seq[i] >= '0' && seq[i] <= '9') {
+            mode = mode * 10 + (seq[i++] - '0');
+            if (mode > 65535) return false;
+        }
+        if (i == start || (i < len && seq[i] != ';')) return false;
+        if (mode == 47 || mode == 1047 || mode == 1049) {
+            removed = true;
+        } else {
+            if (count > 4) kept[count++] = ';';
+            while (start < i) kept[count++] = seq[start++];
+        }
+        i++;
+    }
+    if (!removed) return false;
+    if (count == 4) count = 1;
+    else kept[count++] = final;
+    vt_complete(v, sink, kept, count);
+    return true;
+}
+
+// The parser identifies split OSC and DCS introducers. Cancel OSC before
+// the payload reaches it. DCS stays with the parser for normal processing.
+int vt_write(Vt *v, void *sink, const uint8_t *p, size_t n, size_t *used) {
+    // Isolate a possible DA final. Keep ordinary text in the batched path.
+    // OSC can stop the write early. Bound lookahead on OSC-heavy streams.
+    if (n > 4096) n = 4096;
+    uint32_t boundaries = 0;
+    for (size_t i = 0; i < n; i++) {
+        // Include split ESC introducers and both single-byte forms. If
+        // neither string can start, use the ordinary streaming decoder.
+        if (p[i] == ']' || p[i] == 0x9d) boundaries |= GHOSTTY_TERMINAL_BOUNDARY_OSC_START;
+        if (p[i] == 'P' || p[i] == 0x90) boundaries |= GHOSTTY_TERMINAL_BOUNDARY_DCS_START;
+        const bool screen_mode = v->primary_only && (p[i] == 'h' || p[i] == 'l');
+        if (p[i] != 'c' && !screen_mode) continue;
+        if (i == 0) {
+            bool ground;
+            if (GET(VT_GROUND, &ground)) return -1;
+            if (!ground) {
+                n = 1;
+                if (screen_mode && filter_screen_switch(v, sink, p[i])) {
+                    *used = 1;
+                    return 0;
+                }
+                v->primary_query = !screen_mode && primary_query(v);
+                break;
+            }
+        } else {
+            const uint8_t prev = p[i - 1];
+            if (prev <= 0x1f || prev == 0x7f || prev == '[' || prev == ';' ||
+                (prev >= '0' && prev <= '9')) {
+                n = i;
+                break;
+            }
+        }
+    }
+    if (!boundaries) {
+        vt_complete(v, sink, p, n);
+        v->primary_query = false;
+        *used = n;
+        return 0;
+    }
+    GhosttyTerminalWriteStop stop = GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
+    v->sink = sink;
+    GhosttyResult rc = ghostty_terminal_vt_write_until(v->term, p, n,
+        boundaries, &stop);
+    v->primary_query = false;
+    v->sink = NULL;
+    *used = stop.consumed;
+    if (rc == GHOSTTY_NO_VALUE) return 0;
+    if (rc != GHOSTTY_SUCCESS) return -1;
+    if (stop.reached & GHOSTTY_TERMINAL_BOUNDARY_OSC_START) {
+        ghostty_terminal_vt_write(v->term, (const uint8_t *)"\030", 1);
+        return stop.introducer == GHOSTTY_TERMINAL_STRING_INTRODUCER_ESC ? 1 : 3;
+    }
+    return stop.introducer == GHOSTTY_TERMINAL_STRING_INTRODUCER_ESC ? 2 : 0;
+}
+
+bool vt_screen(Vt *v, size_t *history, bool *alternate) {
+    bool failed;
+    GhosttyTerminalScreen screen;
+    if (GET(VT_PROCESSING_ERROR, &failed) || failed ||
+        GET(SCROLLBACK_ROWS, history) || GET(ACTIVE_SCREEN, &screen)) return false;
+    *alternate = screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+    return true;
+}
+
+// Keep one tracked handle for scrolling. Reposition it relative to the
+// active grid instead of walking the history and allocating it per write.
+bool vt_mark_top(Vt *v) {
+    GhosttyPoint top = {.tag = GHOSTTY_POINT_TAG_ACTIVE};
+    if (v->top) return !ghostty_tracked_grid_ref_set(v->top, v->term, top);
+    return !ghostty_terminal_grid_ref_track(v->term, top, &v->top);
+}
+
+bool vt_top_y(Vt *v, uint32_t *y) {
+    GhosttyPointCoordinate pos;
+    if (!v->top || ghostty_tracked_grid_ref_point(v->top, GHOSTTY_POINT_TAG_SCREEN, &pos)) return false;
+    *y = pos.y;
+    return true;
+}
+
+GhosttyTrackedGridRef vt_directory_mark(Vt *v) {
+    GhosttyPoint p = {.tag = GHOSTTY_POINT_TAG_ACTIVE};
+    GhosttyTrackedGridRef ref = NULL;
+    uint16_t y;
+    if (GET(CURSOR_Y, &y)) return NULL;
+    p.value.coordinate.y = y;
+    if (ghostty_terminal_grid_ref_track(v->term, p, &ref)) return NULL;
+    return ref;
+}
+
+static GhosttyPoint point(uint16_t x, uint32_t y) {
+    return (GhosttyPoint){.tag = GHOSTTY_POINT_TAG_SCREEN,
+                          .value.coordinate = {.x = x, .y = y}};
+}
+
+GhosttyTrackedGridRef vt_track(Vt *v, uint16_t x, uint32_t y) {
+    GhosttyTrackedGridRef ref = NULL;
+    if (ghostty_terminal_grid_ref_track(v->term, point(x, y), &ref)) return NULL;
+    return ref;
+}
+
+bool vt_resolve(GhosttyTrackedGridRef ref, uint16_t *x, uint32_t *y) {
+    GhosttyPointCoordinate pos;
+    if (ghostty_tracked_grid_ref_point(ref, GHOSTTY_POINT_TAG_SCREEN, &pos)) return false;
+    *x = pos.x;
+    *y = pos.y;
+    return true;
+}
+
+typedef struct {
+    uint16_t x, y;
+    uint8_t shape, visible, pending, keyboard;
+    uint8_t colors[259][3];
+    uint8_t modes[10];
+} View;
+
+bool vt_view(Vt *v, View *out) {
+    GhosttyCursorStyle shape;
+    bool visible, pending;
+    if (ghostty_render_state_update(v->render, v->term) ||
+        ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE, &shape) ||
+        GET(CURSOR_X, &out->x) || GET(CURSOR_Y, &out->y) ||
+        GET(CURSOR_VISIBLE, &visible) || GET(CURSOR_PENDING_WRAP, &pending) ||
+        GET(KITTY_KEYBOARD_FLAGS, &out->keyboard) || GET(COLOR_PALETTE, out->colors))
+        return false;
+    out->visible = visible;
+    out->pending = pending;
+    out->shape = shape;
+    if (GET(COLOR_FOREGROUND, out->colors[256])) return false;
+    if (GET(COLOR_BACKGROUND, out->colors[257])) return false;
+    GhosttyResult color = GET(COLOR_CURSOR, out->colors[258]);
+    if (color != GHOSTTY_SUCCESS && color != GHOSTTY_NO_VALUE) return false;
+    const uint16_t modes[] = {1, 66, 1000, 1002, 1003, 1006, 1007, 2004, 2027, 5};
+    for (size_t i = 0; i < sizeof(out->modes); i++) {
+        GhosttyTerminalModeConfig mode = {ghostty_mode_new(modes[i], false), false};
+        if (GET(MODE, &mode)) return false;
+        out->modes[i] = mode.value;
+    }
+    return true;
+}
+
+// Copy only stable identifiers and flags. Iterator views are borrowed
+// from the last render update and must be rebound before each use.
+typedef struct {
+    GhosttyRenderStateRowId id;
+    uint8_t dirty, wrapped, padded;
+} RowStamp;
+
+bool vt_stamps(Vt *v, uint16_t first, RowStamp *out, size_t count) {
+    GhosttyRenderStateDirty dirty;
+    uint16_t cols;
+    if (GET(COLS, &cols) || !cols ||
+        ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty) ||
+        ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &v->iterator))
+        return false;
+    for (size_t i = 0; i < first; i++)
+        if (!ghostty_render_state_row_iterator_next(v->iterator)) return false;
+    for (size_t i = 0; i < count; i++) {
+        bool changed;
+        if (!ghostty_render_state_row_iterator_next(v->iterator) ||
+            ghostty_render_state_row_get(v->iterator, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &out[i].id) ||
+            ghostty_render_state_row_get(v->iterator, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &changed))
+            return false;
+        out[i].dirty = changed || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
+        // Wrap and trailing padding can change without a visual dirty
+        // signal. Read both from the last column of the live grid.
+        GhosttyPoint pos = {.tag = GHOSTTY_POINT_TAG_ACTIVE};
+        pos.value.coordinate.x = cols - 1;
+        pos.value.coordinate.y = first + i;
+        GhosttyGridRef ref;
+        GhosttyRow row;
+        GhosttyCell cell;
+        GhosttyCellWide wide;
+        bool wrapped;
+        if (ghostty_terminal_grid_ref(v->term, pos, &ref) ||
+            ghostty_grid_ref_row(&ref, &row) ||
+            ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrapped) ||
+            ghostty_grid_ref_cell(&ref, &cell) ||
+            ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide)) return false;
+        out[i].wrapped = wrapped;
+        out[i].padded = wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+    }
+    return true;
+}
+
+bool vt_clean(Vt *v) {
+    return !ghostty_render_state_clean(v->render);
+}
+
+bool vt_palette(Vt *v, const uint8_t colors[259][3]) {
+    return !SET(COLOR_PALETTE, colors) && !SET(COLOR_FOREGROUND, colors[256]) &&
+           !SET(COLOR_BACKGROUND, colors[257]) && !SET(COLOR_CURSOR, colors[258]);
+}
+
+static int32_t color(GhosttyStyleColor c) {
+    if (c.tag == GHOSTTY_STYLE_COLOR_PALETTE) return c.value.palette;
+    if (c.tag != GHOSTTY_STYLE_COLOR_RGB) return -1;
+    GhosttyColorRgb rgb = c.value.rgb;
+    return 0x1000000 | (rgb.r << 16) | (rgb.g << 8) | rgb.b;
+}
+
+typedef struct {
+    int32_t fg, bg, underline;
+    uint16_t flags;
+    uint8_t wide, wrap, protected_cell;
+    size_t chars, uri;
+} Cell;
+
+// No grid reference survives the call. An insufficient buffer returns its
+// required length without exposing a partial cluster or truncated URI.
+int vt_cell(Vt *v, uint16_t x, uint32_t y, Cell *out,
+            uint32_t *chars, size_t cap, uint8_t *uri, size_t bytes) {
+    GhosttyGridRef ref;
+    GhosttyRow row;
+    GhosttyCell cell;
+    GhosttyStyle style;
+    GhosttyCellWide wide;
+    GhosttyCellContentTag tag;
+    bool wrap = false, protected_cell;
+    if (ghostty_terminal_grid_ref(v->term, point(x, y), &ref) ||
+        ghostty_grid_ref_cell(&ref, &cell) || ghostty_grid_ref_style(&ref, &style) ||
+        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide) ||
+        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_PROTECTED, &protected_cell) ||
+        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CONTENT_TAG, &tag)) return -1;
+    if (x == 0 && (ghostty_grid_ref_row(&ref, &row) ||
+                   ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrap))) return -1;
+    if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+        style.bg_color.tag = GHOSTTY_STYLE_COLOR_PALETTE;
+        if (ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &style.bg_color.value.palette)) return -1;
+    } else if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+        style.bg_color.tag = GHOSTTY_STYLE_COLOR_RGB;
+        if (ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_RGB, &style.bg_color.value.rgb)) return -1;
+    }
+    out->fg = color(style.fg_color);
+    out->bg = color(style.bg_color);
+    out->underline = color(style.underline_color);
+    out->flags = style.flags;
+    out->wide = wide;
+    out->wrap = wrap;
+    out->protected_cell = protected_cell;
+    GhosttyResult a = ghostty_grid_ref_graphemes(&ref, chars, cap, &out->chars);
+    GhosttyResult b = GHOSTTY_SUCCESS;
+    if (uri) b = ghostty_grid_ref_hyperlink_uri(&ref, uri, bytes, &out->uri);
+    if ((a && a != GHOSTTY_OUT_OF_SPACE) || (b && b != GHOSTTY_OUT_OF_SPACE)) return -1;
+    return a || b;
+}
+
+#ifdef VT_REPLAY
+GhosttyTerminal vt_probe_terminal(Vt *v) { return v->term; }
+#endif

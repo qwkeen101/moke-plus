@@ -165,6 +165,8 @@ data class NetworkEntry(
     /** 最近一次更新订阅时它已不在订阅里：保留，只做标记。 */
     val stale: Boolean = false,
 ) {
+    override fun toString(): String = "NetworkEntry(id=$id)"
+
     val isOfficialControl: Boolean get() = kind == NetworkKind.TAILSCALE && controlUrl == OFFICIAL_CONTROL_URL
     val isNode: Boolean get() = kind == NetworkKind.PROXY && proxyType.isNode
 
@@ -216,8 +218,14 @@ data class NetworkEntry(
 /** netbridge（nodenet）的节点配置；[id] 是运行实例 id，测速时可以是任意合法 id。 */
 internal fun NetworkEntry.nodeConfig(id: String): JSONObject {
     require(isNode) { "not a node" }
-    val o = JSONObject().put("id", id).put("type", proxyType.wireName).put("host", proxyHost).put("port", proxyPort)
-    if (proxyType != ProxyType.VLESS && password.isNotEmpty()) o.put("password", password)
+    return nodeProxyConfig(id, proxyType, proxyHost, proxyPort, password, node)
+}
+
+/** 节点（[ProxyType.isNode]）交给 netbridge 的配置；VLESS 不带 password（用 node 里的 UUID）。 */
+internal fun nodeProxyConfig(id: String, type: ProxyType, host: String, port: Int, password: String, node: NodeSettings): JSONObject {
+    require(type.isNode) { "not a node" }
+    val o = JSONObject().put("id", id).put("type", type.wireName).put("host", host).put("port", port)
+    if (type != ProxyType.VLESS && password.isNotEmpty()) o.put("password", password)
     return node.putInto(o)
 }
 

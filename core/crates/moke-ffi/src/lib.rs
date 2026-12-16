@@ -3,14 +3,57 @@
 
 //! Unified UniFFI export surface (`libmoke_core`) aggregating pure-Rust domain crates.
 
+mod attachment;
+mod extra_keys;
+mod host_form;
+mod host_trust;
+mod lists;
+mod preview;
 mod pty;
 mod restore;
+mod route;
+mod session_title;
+mod sftp;
+mod ssh;
+mod ssh_channel;
+mod ssh_keys;
 mod sync;
 mod telnet;
+mod text;
+mod tmux_identity;
+mod tmux_probe;
+mod tmux_wire;
+mod transfer_plan;
 
+pub use attachment::*;
+pub use extra_keys::*;
+pub use host_form::*;
+pub use host_trust::*;
+pub use lists::*;
+pub use preview::*;
 pub use pty::*;
 pub use restore::*;
+pub use route::*;
+pub use session_title::*;
+pub use sftp::*;
+pub use ssh::*;
+pub use ssh_channel::*;
+pub use ssh_keys::*;
 pub use sync::*;
 pub use telnet::*;
+pub use text::*;
+pub use tmux_identity::*;
+pub use tmux_probe::*;
+pub use tmux_wire::*;
+pub use transfer_plan::*;
 
 uniffi::setup_scaffolding!("moke_core");
+
+#[cfg(feature = "vt-review")]
+mod vt;
+
+#[cfg(feature = "vt-review")]
+#[uniffi::export]
+pub fn vt_link_probe() -> bool {
+    moke_vt::link_probe()
+}

@@ -71,7 +71,7 @@ class SubscriptionTest {
         assertEquals("HK new name", byId.getValue("1").subscriptionKey)
         assertEquals("HK", byId.getValue("2").subscriptionKey)
         assertEquals(0, merge.stale)
-        assertEquals(setOf("HK", "HK new name"), savedSubscriptionKeys(listOf(renamed, exact), sub.id, nodes))
+        assertEquals(setOf("HK", "HK new name"), savedSubscriptionKeys(listOf(renamed, exact).map { it.summary() }, sub.id, nodes))
     }
 
     @Test fun `deleting a subscription keeps its nodes as standalone proxies`() {

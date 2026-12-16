@@ -3,16 +3,32 @@ package com.briqt.moke.terminal
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.view.ViewTreeObserver
 import android.net.Uri
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
+import com.briqt.moke.R
+import com.briqt.moke.localized
+import com.briqt.moke.core.uniffi.DirectoryEvidence
+import com.briqt.moke.core.uniffi.PaneLines
+import com.briqt.moke.core.uniffi.SelectionCaps
+import com.briqt.moke.core.uniffi.TextAction
+import com.briqt.moke.core.uniffi.TextEntity
+import com.briqt.moke.core.uniffi.freeSelectionActions
 import com.briqt.moke.data.KeyboardMode
+import com.briqt.moke.terminal.attach.Attachments
+import com.briqt.moke.terminal.attach.ClipPaste
+import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import com.termux.view.textselection.SelectionContent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 同时实现 {@link TerminalSessionClient}（会话回调）与 {@link TerminalViewClient}（视图/输入回调）。
@@ -30,6 +46,52 @@ class TerminalController(
 
     private val appContext = context.applicationContext
     private val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    private val clipGeneration = java.util.concurrent.atomic.AtomicLong(1L)
+    private val _clipboardVersion = MutableStateFlow(1L)
+    internal val clipboardVersion: StateFlow<Long> = _clipboardVersion.asStateFlow()
+
+    private class WeakClipListener(
+        private val manager: ClipboardManager,
+        owner: TerminalController,
+    ) : ClipboardManager.OnPrimaryClipChangedListener {
+        private val ref = java.lang.ref.WeakReference(owner)
+        override fun onPrimaryClipChanged() {
+            val controller = ref.get()
+            if (controller != null) {
+                controller.noteClipboardChanged()
+            } else {
+                try { manager.removePrimaryClipChangedListener(this) } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private val appClipListener = WeakClipListener(clipboard, this)
+    private val contextClipListener: WeakClipListener?
+    private val clipListenerRegistered: Boolean
+
+    init {
+        var ok = runCatching {
+            clipboard.addPrimaryClipChangedListener(appClipListener)
+            true
+        }.getOrDefault(false)
+        val ctxClipboard = runCatching {
+            context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        }.getOrNull()
+        contextClipListener = if (ctxClipboard != null && ctxClipboard !== clipboard) {
+            WeakClipListener(ctxClipboard, this).also { listener ->
+                ok = runCatching {
+                    ctxClipboard.addPrimaryClipChangedListener(listener)
+                    true
+                }.getOrDefault(false) || ok
+            }
+        } else null
+        clipListenerRegistered = ok
+    }
+
+    private fun noteClipboardChanged() {
+        val next = clipGeneration.incrementAndGet()
+        _clipboardVersion.value = next
+    }
 
     var view: TerminalView? = null
 
@@ -56,36 +118,140 @@ class TerminalController(
     // ---------- TerminalSessionClient ----------
     override fun onTextChanged(changedSession: TerminalSession) { onActivity?.invoke(); view?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession) { onTitle(changedSession.title) }
-    override fun onDirectoryChanged(session: TerminalSession, uri: String) { onDirectory(uri) }
-    override fun onSessionFinished(finishedSession: TerminalSession) { onFinished(finishedSession.exitStatus) }
+    override fun onDirectoryChanged(session: TerminalSession, uri: String) {
+        // Reported as it is parsed, so the cursor is where output under the reported directory begins, and where
+        // output under the previous report ends. A report from another machine vouches for nothing, not even
+        // for the output before it, which may already come from there.
+        val emulator = session.emulator
+        if (emulator != null) noteDirectoryReport(OscDirectoryReport.parse(uri)?.takeIf(directoryReportFromTarget)?.path, emulator)
+        onDirectory(uri)
+    }
 
-    override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
-        if (!text.isNullOrEmpty()) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("moke", text))
+    private fun noteDirectoryReport(path: String?, emulator: TerminalEmulator) {
+        val anchor = DirectoryAnchor.at(path, emulator)
+        val row = anchor.row(emulator) ?: return
+        var barrier = false
+        // An earlier report below this row is from a screen that was cleared or redrawn since; another report on
+        // this same row that disagrees with [path] is an observed conflict. Either seals everything above [row] so
+        // an older report never pairs across a conflict or redraw.
+        reports.retainAll { existing ->
+            val r = existing.row(emulator)
+            if (r == null) {
+                false
+            } else if (r < row) {
+                true
+            } else {
+                if (r > row || existing.key == null || existing.key != path) barrier = true
+                false
+            }
         }
+        if (barrier && path != null && reports.lastOrNull()?.key != null) {
+            reports.add(DirectoryAnchor.at(null, emulator))
+        }
+        if (path != null || reports.lastOrNull()?.key != null) {
+            reports.add(anchor)
+        }
+        while (reports.size > MAX_REPORTS) reports.removeAt(0)
+        reportsVersion++
     }
 
     /**
-     * 剪贴板里是图片（或图片文件）时调用：返回 true 表示已接手（上传后再插入路径），
-     * 不再按文字粘贴；null 或返回 false 时照旧粘贴文字。
+     * Rows each directory report vouches for: from the report up to the next report, when that one names the
+     * same directory on the same machine. Output after the latest report belongs to a command still running
+     * (possibly a login elsewhere) and has no directory yet; output ended by another machine's report, or an
+     * invalid one, may already come from there; output between reports of two directories may belong to
+     * either (`cd b && make` and output before `cd b` look the same). A later report never changes what an
+     * earlier pair vouches for. Changes no report shows, such as a login elsewhere that reports nothing or a
+     * subshell changing directory, are not detected.
      */
-    var onPasteImages: ((List<Uri>) -> Boolean)? = null
-
-    override fun onPasteTextFromClipboard(session: TerminalSession?) {
-        val emulator = session?.emulator ?: return
-        val clip = clipboard.primaryClip ?: return
-        val handler = onPasteImages
-        if (handler != null) {
-            val images = runCatching { TerminalImages.clipImages(appContext, clip) }.getOrDefault(emptyList())
-            if (images.isNotEmpty() && handler(images)) return
+    private fun reportedDirectories(emulator: TerminalEmulator): List<DirectoryEvidence> =
+        reports.zipWithNext().mapNotNull { (from, until) ->
+            val path = from.key ?: return@mapNotNull null
+            if (until.key != path) return@mapNotNull null
+            val start = from.row(emulator) ?: return@mapNotNull null
+            val end = until.row(emulator) ?: return@mapNotNull null
+            DirectoryEvidence(path, start, end, false).takeIf { start < end }
         }
-        if (clip.itemCount > 0) {
-            val text = clip.getItemAt(0).coerceToText(appContext)?.toString()
-            if (!text.isNullOrEmpty()) {
-                view?.mokePrepareForUserInput()
-                emulator.paste(text)
+    override fun onSessionFinished(finishedSession: TerminalSession) { onFinished(finishedSession.exitStatus) }
+
+    /** Whether this session is the one the user is looking at; remote clipboard writes count only then. */
+    var isForegroundVisible: () -> Boolean = { false }
+
+    override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
+        setClipboard(text)
+    }
+
+    /** OSC 52: only the visible foreground session may write; background requests are dropped, not queued. */
+    override fun onRemoteCopyTextToClipboard(session: TerminalSession, text: String?) {
+        if (isForegroundVisible()) setClipboard(text)
+    }
+
+    private fun setClipboard(text: String?) {
+        if (text.isNullOrEmpty()) return
+        // Very large clips can exceed the system's transaction limit; the copy is then dropped silently.
+        runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("moke", text)) }
+    }
+
+    /**
+     * Files pasted into this session go to its host. The flag says whether the menu the user tapped announced
+     * an upload; null when the session cannot take files.
+     */
+    internal var onAttachments: ((List<Uri>, Boolean) -> Unit)? = null
+    internal var canUploadAttachments: () -> Boolean = { false }
+
+    override fun onPasteTextFromClipboard(session: TerminalSession?) =
+        paste(session, expectedUpload = false, token = null)
+
+    private fun paste(
+        session: TerminalSession?,
+        expectedUpload: Boolean,
+        token: PasteConsentToken?,
+    ) {
+        session?.emulator ?: return
+        val genBefore = clipGeneration.get()
+        val clip = clipboard.primaryClip ?: return
+        val genAfter = clipGeneration.get()
+        val desc = clip.description
+        val announcedUpload = expectedUpload &&
+            token != null &&
+            clipListenerRegistered &&
+            canUploadAttachments() &&
+            genBefore == token.generation &&
+            genAfter == token.generation &&
+            desc != null &&
+            Attachments.clipLooksLikeFiles(desc) &&
+            desc.timestamp == token.timestamp &&
+            desc.label?.toString() == token.label &&
+            List(desc.mimeTypeCount) { desc.getMimeType(it) } == token.mimeTypes
+        when (val paste = Attachments.fromClip(appContext, clip)) {
+            is ClipPaste.Files ->
+                onAttachments?.invoke(paste.uris, announcedUpload) ?: toast(R.string.attach_telnet)
+            // Never paste a content:// address as text: it means nothing on the remote side.
+            ClipPaste.Unsupported -> toast(R.string.attach_unreadable)
+            // Text only: a file in the clip is never read into the terminal as its contents.
+            // When the user tapped an "Upload and paste" item, a swap to plain text must never inject text.
+            ClipPaste.Text -> {
+                if (expectedUpload) return
+                Attachments.clipText(appContext, clip)?.takeIf { it.isNotEmpty() }?.let { pasteText(session, it) }
             }
         }
+    }
+
+    /** Types [text] into [session] as a paste (bracketed when the program asked for it), without Enter. */
+    private fun pasteText(session: TerminalSession, text: String) {
+        val emulator = session.emulator ?: return
+        view?.mokePrepareForUserInput()
+        emulator.paste(text)
+    }
+
+    internal fun tryPasteText(session: TerminalSession, text: String): Boolean {
+        if (!session.tryPaste(text)) return false
+        view?.mokePrepareForUserInput()
+        return true
+    }
+
+    private fun toast(text: Int) {
+        android.widget.Toast.makeText(appContext, appContext.localized(text), android.widget.Toast.LENGTH_SHORT).show()
     }
 
     /** 远端响铃（title/body 为 null）或 OSC 9 / 777 通知：交给 [TerminalAlerts] 决定是否提醒。 */
@@ -116,28 +282,498 @@ class TerminalController(
         return scale
     }
 
-    /** 单击命中了终端里的链接（由界面弹出"打开 / 复制"操作条）。 */
-    var onLinkTapped: ((String) -> Unit)? = null
+    internal var onLinkTapped: ((ContentSelection) -> Unit)? = null
+    /** A long press selected a link or path; its menu is shown by the page while the selection lasts. */
+    internal var onEntitySelected: ((ContentSelection) -> Unit)? = null
+    /** The selection stopped being that entity (handles moved): its menu goes away. */
+    internal var onEntityReleased: ((ContentSelection) -> Unit)? = null
+    internal var onContentAction: ((TextAction, ContentSelection, LinkChoice?) -> Unit)? = null
+    internal var selectionSessionId: String? = null
+    internal var canForwardLink: () -> Boolean = { false }
+    internal var canPreviewPath: () -> Boolean = { false }
+    /** Working directory the session can vouch for right now, or null. */
+    internal var directoryEvidence: () -> TerminalDirectory? = { null }
+    /** Whether a directory report names the machine this session connects to. */
+    internal var directoryReportFromTarget: (OscDirectoryReport) -> Boolean = { false }
+    private val reports = ArrayList<DirectoryAnchor>()
+    private var reportsVersion = 0L
+
+    /** Where output under a pane directory begins, and the invalidation and observation generation it came from. */
+    private class PaneAnchor(val anchor: DirectoryAnchor, val invalidation: Long, val generation: Long)
+    private val paneLock = Any()
+    private var paneAnchor: PaneAnchor? = null
+    /** No anchor is taken from an observation at or before this generation; the screen or page changed since. */
+    private var paneReanchorAfter = 0L
+    private var publishedPaneKey: String? = null
+    private var publishedPaneGeneration = 0L
+    private var paneInvalidations = 0L
+    private var panePublications = 0L
+    private val panePublicationsState = MutableStateFlow(0L)
+    /** Counts multiplexer state publications, so the page sees every revocation and every new observation. */
+    internal val panePublished: StateFlow<Long> = panePublicationsState.asStateFlow()
 
     /**
-     * 单击：点中链接就交给 [onLinkTapped]，否则弹键盘。远端鼠标点击走 [onMouseTap]，
-     * 只激活本地输入，不把程序界面中的 URL 再当成本地链接。
+     * Every multiplexer state as it is published, on any thread: [key] is the pane directory key the state can
+     * vouch for, with the [generation] of the successful observation it comes from, or null when the state cannot
+     * vouch (several panes, a mode, another program, no current pane). Any ineligible state or change of key
+     * revokes the current anchor for good; re-publishing the same observation generation (for example when
+     * toggling `refreshing` or updating routes) never counts as a newer observation.
      */
-    override fun onSingleTapUp(e: MotionEvent?) {
-        val url = e?.let { linkAt(it) }
-        val handler = onLinkTapped
-        if (url != null && handler != null) handler(url) else showKeyboard()
+    internal fun notePanePublished(key: String?, generation: Long) = synchronized(paneLock) {
+        val usable = key?.takeIf { generation > 0L }
+        if (usable == null || usable != publishedPaneKey || generation < publishedPaneGeneration) {
+            paneInvalidations++
+            paneReanchorAfter = maxOf(paneReanchorAfter, publishedPaneGeneration)
+        }
+        publishedPaneKey = usable
+        if (usable != null && generation >= publishedPaneGeneration) {
+            publishedPaneGeneration = generation
+        }
+        panePublicationsState.value = ++panePublications
     }
 
-    override fun onMouseTap(e: MotionEvent?) {
-        showKeyboard()
+    /**
+     * The multiplexer's active pane directory as the page last saw it ([key] null when there is none). Output
+     * below the cursor position when a directory is first seen, while the observation can vouch for the screen,
+     * is taken to be written under it, until an observation invalidates it. Rebuilding an anchor after a screen
+     * rebuild, leaving the page or an invalidating state requires a strictly newer observation [generation].
+     */
+    internal fun notePaneDirectory(key: String?, ready: Boolean, generation: Long) {
+        val emulator = view?.mEmulator
+        synchronized(paneLock) {
+            val held = currentPaneAnchorLocked(emulator)
+            // Seen again unchanged: output since the anchor stays under it.
+            if (held != null && ready && key == held.anchor.key) return
+            paneAnchor = if (
+                key == null || !ready || emulator == null ||
+                key != publishedPaneKey || generation != publishedPaneGeneration ||
+                generation <= paneReanchorAfter
+            ) {
+                null
+            } else {
+                PaneAnchor(DirectoryAnchor.at(key, emulator), paneInvalidations, generation)
+            }
+        }
     }
 
-    private fun linkAt(e: MotionEvent): String? {
-        val v = view ?: return null
+    /** The pane anchor while it holds; an invalidated anchor, or one from a rebuilt screen, is dropped for good. */
+    private fun currentPaneAnchor(emulator: TerminalEmulator?): PaneAnchor? = synchronized(paneLock) {
+        currentPaneAnchorLocked(emulator)
+    }
+
+    private fun currentPaneAnchorLocked(emulator: TerminalEmulator?): PaneAnchor? {
+        val held = paneAnchor ?: return null
+        if (held.invalidation == paneInvalidations && emulator != null && held.anchor.row(emulator) != null) return held
+        paneAnchor = null
+        // A resize or another screen: anchor again only from a strictly newer successful observation.
+        if (held.invalidation == paneInvalidations) {
+            paneReanchorAfter = maxOf(paneReanchorAfter, publishedPaneGeneration, held.generation)
+        }
+        return null
+    }
+
+    /** The page went away: directory anchors and cached evidence are rebuilt only from newer observations. */
+    internal fun forgetPaneDirectory() {
+        synchronized(paneLock) {
+            paneAnchor = null
+            paneReanchorAfter = maxOf(paneReanchorAfter, publishedPaneGeneration)
+        }
+        evidenceCache = null
+    }
+
+    /** Whether the pane anchor a selection's evidence was measured from still holds. */
+    internal fun anchorHolds(evidence: SelectionEvidence): Boolean =
+        evidence.anchor != null && currentPaneAnchor(view?.mEmulator) === evidence.anchor
+
+    /**
+     * A seam for the pane's own logical lines (for example the multiplexer's joined capture of the visible pane).
+     * Nothing supplies them yet, so rows are joined by wrap markers and inference only. When supplied and
+     * matching the screen, they would confirm which rows continue each other.
+     */
+    internal var paneLines: () -> PaneLines? = { null }
+    private val freeActions by lazy { freeSelectionActions() }
+
+    private fun caps() = SelectionCaps(onContentAction != null, canForwardLink(), canPreviewPath())
+    private var evidenceCache: Pair<List<Any?>, SelectionEvidence>? = null
+
+    /** Recomputed when the screen content, the history position or generation, or a directory anchor changes. */
+    private fun evidence(emulator: TerminalEmulator?): SelectionEvidence {
+        val source = directoryEvidence()
+        val anchor = currentPaneAnchor(emulator)
+        val key = listOf(emulator, emulator?.contentVersion, emulator?.screen?.historyShift,
+            emulator?.screen?.historyGeneration, reportsVersion, anchor, source)
+        evidenceCache?.let { (cached, value) -> if (cached == key) return value }
+        val directories = when {
+            emulator == null || source == null || !source.ready -> emptyList()
+            source.pane -> anchor?.anchor?.takeIf { it.key == source.key }?.row(emulator)
+                ?.let { listOf(DirectoryEvidence(source.path, it, Int.MAX_VALUE, true)) }.orEmpty()
+            else -> reportedDirectories(emulator)
+        }
+        return SelectionEvidence(directories, paneLines(), source.takeIf { directories.isNotEmpty() },
+            anchor.takeIf { source?.pane == true && directories.isNotEmpty() })
+            .also { evidenceCache = key to it }
+    }
+    private fun sessionId(v: TerminalView) = selectionSessionId ?: v.currentSession?.mHandle
+
+    private fun selection(v: TerminalView, col: Int, row: Int): ContentSelection? {
         val emulator = v.mEmulator ?: return null
-        val (column, row) = v.getColumnAndRow(e, true).let { it[0] to it[1] }
-        return runCatching { TerminalLinks.urlAt(emulator, column, row) }.getOrNull()
+        val id = sessionId(v) ?: return null
+        val capabilities = caps()
+        val known = evidence(emulator)
+        val hit = TerminalLinks.hit(emulator, col, row, id, v.bindingGeneration, capabilities, known) ?: return null
+        return ContentSelection(emulator, col, row, hit, capabilities, known)
+    }
+
+    internal fun current(link: ContentSelection): Boolean {
+        val v = view ?: return false
+        return link.refresh(v.mEmulator, sessionId(v), v.bindingGeneration, caps(), evidence(v.mEmulator))
+    }
+
+    /** Only index `0` (the primary recognized address displayed in the action card) may be executed. */
+    internal fun performContentAction(action: TextAction, link: ContentSelection, choice: Int = 0) {
+        if (choice != 0) return
+        if (!current(link)) return
+        val target = link.hit.linkChoices.firstOrNull()
+        if (link.hit.url != null && target == null) return
+        if (action !in (target?.actions ?: link.hit.actions)) return
+        link.consume()
+        when (action) {
+            TextAction.COPY_LINK -> setClipboard(target?.url)
+            TextAction.COPY -> setClipboard(link.hit.copyText)
+            else -> onContentAction?.invoke(action, link, target)
+        }
+    }
+
+    /** Binds an "Upload and paste" menu label to the exact clipboard generation and description shown to the user. */
+    internal data class PasteConsentToken(
+        val generation: Long,
+        val timestamp: Long,
+        val label: String?,
+        val mimeTypes: List<String>,
+    )
+
+    internal data class SelectionPasteState(
+        val canPaste: Boolean,
+        val announcesUpload: Boolean,
+        val token: PasteConsentToken? = null,
+    )
+
+    internal fun selectionPasteState(mintConsentToken: Boolean = true): SelectionPasteState {
+        val genBefore = clipGeneration.get()
+        val desc = clipboard.primaryClipDescription
+        val canPaste = desc != null || clipboard.hasPrimaryClip()
+        val genAfter = clipGeneration.get()
+        val announcesUpload = canPaste && canUploadAttachments() && Attachments.clipLooksLikeFiles(desc)
+        val token = if (mintConsentToken && announcesUpload && clipListenerRegistered && desc != null && genBefore == genAfter) {
+            PasteConsentToken(
+                generation = genBefore,
+                timestamp = desc.timestamp,
+                label = desc.label?.toString(),
+                mimeTypes = List(desc.mimeTypeCount) { desc.getMimeType(it) },
+            )
+        } else null
+        return SelectionPasteState(canPaste = canPaste, announcesUpload = announcesUpload, token = token)
+    }
+
+    /**
+     * Mints at most one [PasteConsentToken] for the lifetime of a single menu open cycle (and only if
+     * the host window had focus when that menu opened). When [awaitPopupFocus] is true (for focusable
+     * `DropdownMenu` popups), minting is deferred until the popup window first acquires focus while
+     * keeping the clipboard generation pinned to menu open, so the normal Activity -> Popup focus
+     * handoff does not self-revoke while any subsequent focus loss or clipboard mutation permanently
+     * revokes upload consent.
+     */
+    internal class BoundPasteSession(
+        private val controller: TerminalController,
+        private val bound: Boolean,
+        initiallyFocused: Boolean,
+        private val awaitPopupFocus: Boolean = false,
+    ) {
+        private val openGeneration: Long = controller.clipGeneration.get()
+        private var consentRevoked: Boolean = !bound || !initiallyFocused
+        private var mintAttempted: Boolean = !bound || !initiallyFocused
+        private var popupFocusObserved: Boolean = false
+        private var hostLostFocusSinceOpen: Boolean = !initiallyFocused
+        private var mintedToken: PasteConsentToken? = null
+
+        init {
+            if (!awaitPopupFocus && bound && initiallyFocused) {
+                tryMintOnce()
+            }
+        }
+
+        private fun tryMintOnce() {
+            if (mintAttempted || consentRevoked) return
+            mintAttempted = true
+            if (controller.clipGeneration.get() != openGeneration) {
+                consentRevoked = true
+                return
+            }
+            val minted = controller.selectionPasteState(mintConsentToken = true).token
+            if (minted != null && minted.generation == openGeneration) {
+                mintedToken = minted
+            } else {
+                consentRevoked = true
+            }
+        }
+
+        fun onPopupFocusChanged(focused: Boolean) {
+            if (!awaitPopupFocus) {
+                if (!focused) consentRevoked = true
+                return
+            }
+            if (focused) {
+                if (!popupFocusObserved) {
+                    popupFocusObserved = true
+                    tryMintOnce()
+                }
+            } else if (popupFocusObserved) {
+                consentRevoked = true
+            }
+        }
+
+        fun onHostFocusChanged(focused: Boolean) {
+            if (!focused) {
+                hostLostFocusSinceOpen = true
+            } else if (hostLostFocusSinceOpen || (awaitPopupFocus && popupFocusObserved)) {
+                consentRevoked = true
+            }
+        }
+
+        fun revoke() {
+            consentRevoked = true
+        }
+
+        fun activeToken(popupFocused: Boolean): PasteConsentToken? {
+            if (!awaitPopupFocus) {
+                if (!popupFocused) {
+                    consentRevoked = true
+                    return null
+                }
+            } else if (popupFocusObserved) {
+                if (!popupFocused) {
+                    consentRevoked = true
+                    return null
+                }
+            } else if (popupFocused) {
+                onPopupFocusChanged(true)
+            } else {
+                consentRevoked = true
+                return null
+            }
+            if (!bound || consentRevoked) return null
+            val token = mintedToken ?: return null
+            if (token.generation != controller.clipGeneration.get()) {
+                consentRevoked = true
+                return null
+            }
+            return token
+        }
+
+        fun currentState(windowFocused: Boolean, clipVersion: Long): SelectionPasteState {
+            if (!bound) return SelectionPasteState(canPaste = false, announcesUpload = false, token = null)
+            if (awaitPopupFocus && !popupFocusObserved) {
+                if (clipVersion != openGeneration) {
+                    consentRevoked = true
+                }
+                return controller.selectionPasteState(mintConsentToken = false)
+            }
+            if (!windowFocused) {
+                consentRevoked = true
+            }
+            val token = mintedToken
+            if (!consentRevoked && token != null && token.generation == clipVersion) {
+                val live = controller.selectionPasteState(mintConsentToken = false)
+                if (live.announcesUpload) {
+                    return SelectionPasteState(canPaste = live.canPaste, announcesUpload = true, token = token)
+                }
+                consentRevoked = true
+                return live
+            }
+            consentRevoked = true
+            return controller.selectionPasteState(mintConsentToken = false)
+        }
+    }
+
+    internal fun createBoundPasteSession(
+        bound: Boolean,
+        initiallyFocused: Boolean = true,
+        awaitPopupFocus: Boolean = false,
+    ): BoundPasteSession = BoundPasteSession(
+        this,
+        bound = bound,
+        initiallyFocused = initiallyFocused,
+        awaitPopupFocus = awaitPopupFocus,
+    )
+
+    /** Pastes from an interactive menu item bound to [session], [expectedUpload], and [token]. */
+    internal fun pasteFromMenu(
+        session: TerminalSession?,
+        expectedUpload: Boolean,
+        token: PasteConsentToken? = null,
+    ) {
+        val v = view ?: return
+        if (v.currentSession !== session) return
+        paste(session, expectedUpload = expectedUpload, token = token)
+    }
+
+
+    /** Synchronizes the highlighted per-row spans and selection handles for the primary recognized target (`choice == 0`). */
+    internal fun updateEntitySelection(link: ContentSelection, choice: Int) {
+        if (choice != 0) return
+        val v = view ?: return
+        if (!current(link)) return
+        val target = link.hit.linkChoices.firstOrNull()
+        val spans = target?.spans ?: link.hit.spans
+        val first = spans.firstOrNull() ?: return
+        val last = spans.lastOrNull() ?: return
+        v.updateEntitySelection(
+            first.row,
+            first.startCol,
+            last.row,
+            (last.endCol - 1).coerceAtLeast(last.startCol),
+            spans.toRowSpans(),
+            target?.url ?: link.hit.copyText,
+        )
+    }
+
+    override fun onSingleTapUp(e: MotionEvent?) {
+        val v = view ?: return
+        val link = if (e != null && v.isGridTouch(e)) {
+            val point = v.getColumnAndRow(e, true)
+            selection(v, point[0], point[1])
+        } else null
+        // A tap on a link only ever shows its menu; it never raises the keyboard.
+        if (link?.hit?.url != null) onLinkTapped?.invoke(link) else showKeyboard()
+    }
+
+    override fun onMouseTap(e: MotionEvent?) { showKeyboard() }
+
+    override fun selectText(view: TerminalView, column: Int, row: Int): SelectionContent {
+        val selected = selection(view, column, row)
+        val hit = selected?.hit
+        val first = hit?.spans?.firstOrNull()
+        val last = hit?.spans?.lastOrNull()
+        val session = view.currentSession
+        val entity = hit?.takeUnless { it.entity == TextEntity.TEXT }
+        val entityMenu = selected != null && entity != null && onEntitySelected != null
+        // Only plain-text selections can offer Paste; entity hits avoid reading clipboard description or minting tokens.
+        val pasteSession = if (!entityMenu && selected != null && TextAction.PASTE in selected.hit.actions) {
+            createBoundPasteSession(bound = true, initiallyFocused = view.hasWindowFocus())
+        } else {
+            null
+        }
+        var focusListenerRegistered = false
+        val focusListener = pasteSession?.let { boundPaste ->
+            ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+                if (!focused) boundPaste.revoke()
+            }
+        }
+        if (focusListener != null && view.viewTreeObserver.isAlive) {
+            view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+            focusListenerRegistered = true
+        }
+        fun detachFocusListener() {
+            if (focusListenerRegistered && focusListener != null) {
+                focusListenerRegistered = false
+                if (view.viewTreeObserver.isAlive) {
+                    view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+                }
+            }
+        }
+        val staticItems = mapOf(
+            TextAction.PREVIEW to R.string.viewer_mode_preview,
+            TextAction.OPEN to R.string.link_open,
+            TextAction.FORWARD_OPEN to R.string.link_forward_open,
+            TextAction.COPY_LINK to R.string.link_copy,
+            TextAction.COPY to R.string.copy_text,
+        ).mapValues { (action, titleRes) ->
+            SelectionContent.Item(
+                action.ordinal + 1,
+                view.context.getString(titleRes),
+                false,
+                action == TextAction.COPY,
+            )
+        }
+        fun itemFor(action: TextAction): SelectionContent.Item {
+            if (action != TextAction.PASTE) return staticItems.getValue(action)
+            val pasteState = pasteSession?.currentState(
+                windowFocused = view.hasWindowFocus(),
+                clipVersion = clipboardVersion.value,
+            ) ?: selectionPasteState(mintConsentToken = false)
+            val itemId = if (pasteState.announcesUpload) ITEM_PASTE_UPLOAD else ITEM_PASTE_PLAIN
+            val titleRes = if (pasteState.announcesUpload) R.string.attach_paste_upload else R.string.paste_text
+            return SelectionContent.Item(
+                itemId,
+                view.context.getString(titleRes),
+                true,
+                false,
+            )
+        }
+        if (entityMenu) onEntitySelected?.invoke(selected)
+        val entitySpans = entity?.spans?.toRowSpans()
+        var handleMoved = false
+        return object : SelectionContent(
+            first?.row ?: row,
+            first?.startCol ?: column,
+            last?.row ?: row,
+            last?.endCol?.minus(1)?.coerceAtLeast(last.startCol) ?: column,
+            entity?.copyText,
+        ) {
+            override fun hostShowsActions() = entityMenu
+            override fun rowSpans() = entitySpans
+            override fun isCurrent() = selected != null && current(selected)
+            override fun onFreeSelection() {
+                handleMoved = true
+                detachFocusListener()
+                pasteSession?.revoke()
+                if (entityMenu) onEntityReleased?.invoke(selected)
+            }
+
+            override fun onDismiss() {
+                detachFocusListener()
+            }
+
+            private fun allowedActions(free: Boolean): List<TextAction> = when {
+                free || handleMoved -> freeActions
+                selected == null -> emptyList()
+                !current(selected) -> emptyList()
+                entityMenu -> emptyList()
+                selected.hit.url != null && selected.hit.mayBeCut ->
+                    selected.hit.actions.filter { it == TextAction.COPY_LINK }
+                else -> selected.hit.actions
+            }
+
+            override fun actions(free: Boolean): List<SelectionContent.Item> =
+                allowedActions(free).map(::itemFor)
+
+            override fun perform(id: Int, free: Boolean, selectedText: String) {
+                if (this@TerminalController.view !== view || view.currentSession !== session) return
+                val allowed = allowedActions(free)
+                if (id == ITEM_PASTE_PLAIN || id == ITEM_PASTE_UPLOAD) {
+                    if (TextAction.PASTE !in allowed) return
+                    val expectedUpload = id == ITEM_PASTE_UPLOAD
+                    paste(
+                        session,
+                        expectedUpload = expectedUpload,
+                        token = if (expectedUpload) pasteSession?.activeToken(view.hasWindowFocus()) else null,
+                    )
+                    return
+                }
+                val action = TextAction.entries.getOrNull(id - 1) ?: return
+                if (action !in allowed || action == TextAction.PASTE) return
+                when (action) {
+                    TextAction.COPY -> setClipboard(selectedText)
+                    TextAction.COPY_LINK -> if (selected != null) {
+                        performContentAction(TextAction.COPY_LINK, selected, choice = 0)
+                    }
+                    else -> if (selected != null) {
+                        if (selected.hit.url != null && selected.hit.mayBeCut) return
+                        performContentAction(action, selected, choice = 0)
+                    }
+                }
+            }
+        }
     }
 
     /** 请求显示软键盘前的门控；返回 false 时本次请求不再继续。 */
@@ -227,7 +863,11 @@ class TerminalController(
     override fun logStackTrace(tag: String?, e: Exception?) { Log.e(tag ?: TAG, "", e) }
 
     companion object {
+        internal val ITEM_PASTE_PLAIN: Int = TextAction.PASTE.ordinal + 1
+        internal val ITEM_PASTE_UPLOAD: Int = TextAction.entries.size + 1
         private const val TAG = "moke"
+        /** Directory reports kept for the rows on screen and in scrollback. */
+        private const val MAX_REPORTS = 512
         // 与 SettingsStore 的字号范围/默认保持一致（避免耦合，此处复述常量）。
         const val DEFAULT_FONT_SIZE_SP = 11.5f
         const val FONT_SIZE_STEP = 0.5f

@@ -1,6 +1,6 @@
 module github.com/briqt/moke/netbridge
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/ProtonMail/go-crypto v1.5.2
@@ -8,7 +8,7 @@ require (
 	github.com/sagernet/sing-box v1.14.6
 	github.com/sagernet/sing-quic v0.7.2-0.20261126024618-6fa4bb84d0bd
 	github.com/sagernet/sing-vmess v0.2.9-0.20261124075649-4acc92a6f6c6
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	gopkg.in/yaml.v3 v3.0.1
 	tailscale.com v1.106.4
 )
@@ -91,7 +91,7 @@ require (
 	go.uber.org/zap/exp v0.3.0 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/mobile v0.0.0-20261011034528-197770444867 // indirect
 	golang.org/x/mod v0.43.0 // indirect

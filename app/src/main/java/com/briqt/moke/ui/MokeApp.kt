@@ -22,6 +22,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -39,11 +46,12 @@ import com.briqt.moke.terminal.HostKeyChangePrompt
 import com.briqt.moke.terminal.HostKeyPrompt
 import com.briqt.moke.terminal.TailscaleSshAuth
 import com.briqt.moke.ui.theme.MokeMono
-import com.briqt.moke.data.Host
-import com.briqt.moke.data.KeyEntry
+import com.briqt.moke.data.HostSummary
+import com.briqt.moke.data.StoreFailure
+import com.briqt.moke.data.StoreResult
+import com.briqt.moke.data.summary
 import com.briqt.moke.data.ListState
 import com.briqt.moke.data.NetworkKind
-import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.KeyboardMode
 import com.briqt.moke.data.ThemeMode
 import com.briqt.moke.terminal.Tmux
@@ -60,7 +68,7 @@ enum class HomeTab { Connections, Sessions, Settings }
  */
 sealed interface Screen {
     data object Home : Screen
-    data class Edit(val host: Host?, val back: Screen = Home) : Screen
+    data class Edit(val hostId: String?, val back: Screen = Home) : Screen
     data class Terminal(val sessionId: String, val visit: Any = Any()) : Screen
     data object Appearance : Screen
     data object TerminalSettings : Screen
@@ -78,26 +86,40 @@ sealed interface Screen {
     /** 设置 → 同步（WebDAV 配置网盘）及其 WebDAV 设置页、单个备份的详情页。 */
     data object Sync : Screen
     data object SyncSetup : Screen
-    data class SyncBackup(val backup: com.briqt.moke.sync.RemoteBackup) : Screen
+    /** [visit] identifies one opening of the detail page; a restore result is shown only to the same visit. */
+    data class SyncBackup(
+        val backup: com.briqt.moke.sync.RemoteBackup,
+        val visit: String = java.util.UUID.randomUUID().toString(),
+    ) : Screen
 
-    /** Keep the opening snapshot: a read failure must not turn an existing editor into a new entry. */
-    data class NetworkEdit(val kind: NetworkKind, val entry: NetworkEntry?, val back: Screen) : Screen
+    /** Resolve the saved row only inside the editor. */
+    data class NetworkEdit(val kind: NetworkKind, val entryId: String?, val back: Screen) : Screen
 
-    /** 网络 → 订阅（新建或编辑）；同样保留打开时的快照。 */
+    /** 网络 → 订阅（新建或编辑）；保留打开时的快照。 */
     data class SubscriptionEdit(val subscription: com.briqt.moke.data.Subscription?, val back: Screen = Networks) : Screen
-    data class KeyEdit(val entry: KeyEntry?, val createMode: KeyCreateMode = KeyCreateMode.GENERATE, val back: Screen = Keys) : Screen
+    data class KeyEdit(val entryId: String?, val createMode: KeyCreateMode = KeyCreateMode.GENERATE, val back: Screen = Keys) : Screen
+
 
     /**
      * 远端文件页。[sessionId] 非空表示关联到指定终端会话（可把路径发回该终端），
      * [back] 记录离开文件页时的显式返回落点。
      */
     data class Files(val hostId: String, val sessionId: String?, val back: Screen = Home) : Screen
-    data class FileViewer(val hostId: String, val sessionId: String?, val back: Screen = Home) : Screen
+    sealed interface FileViewer : Screen {
+        val hostId: String
+        val parent: Screen
+
+        data class FromFiles(override val parent: Files) : FileViewer {
+            override val hostId: String get() = parent.hostId
+        }
+        data class FromTerminal(override val hostId: String, override val parent: Terminal, val path: String) : FileViewer
+    }
 }
 
 @Composable
 fun MokeApp(vm: MokeViewModel = viewModel()) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
+    val pickAttachments = rememberAttachmentPicker(vm) { screen as? Screen.Terminal }
     var homeTab by remember { mutableStateOf(HomeTab.Connections) }
     val navigationScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -112,7 +134,16 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     val hosts by vm.hosts.collectAsState()
     val hostsState by vm.hostsState.collectAsState()
     val syncSettings by vm.syncSettings.collectAsState()
-    val lastRestore by vm.lastRestore.collectAsState()
+    val restoreRun by vm.restoreRun.collectAsState()
+    val restoredLanguagePending by vm.restoredLanguagePending.collectAsState()
+    val activityContext = LocalContext.current
+    // Apply a restored language once the backup page is left, whichever way it was left.
+    LaunchedEffect(screen is Screen.SyncBackup, restoredLanguagePending) {
+        if (restoredLanguagePending && screen !is Screen.SyncBackup && vm.consumeRestoredLanguage()) {
+            (activityContext as? android.app.Activity)?.recreate()
+        }
+    }
+    val backupOp by vm.backupOp.collectAsState()
     val syncSubtitle = (syncSettings as? MokeViewModel.SyncSettingsState.Ready)?.let { ready ->
         syncSummary(ready.settings) ?: androidx.compose.ui.res.stringResource(com.briqt.moke.R.string.menu_sync_off)
     }.orEmpty()
@@ -156,7 +187,6 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     val autoTrustNewHostKey by vm.autoTrustNewHostKey.collectAsState()
     val terminalAlerts by vm.terminalAlerts.collectAsState()
     val pasteImagesAsPath by vm.pasteImagesAsPath.collectAsState()
-    val imageUploads by vm.imageUploads.collectAsState()
     val hostKeyRequest by vm.hostKeyRequest.collectAsState()
     val hostKeyChange by vm.hostKeyChange.collectAsState()
     val sshAuthRequests by TailscaleSshAuth.pending.collectAsState()
@@ -289,16 +319,16 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             homeTab = HomeTab.Sessions
         } else screen = target
     }
-    fun editHost(host: Host, back: Screen = Screen.Home) {
+    fun editHost(host: HostSummary, back: Screen = Screen.Home) {
         val latest = (hostsState as? ListState.Ready)?.items?.firstOrNull { it.id == host.id } ?: host
-        screen = Screen.Edit(latest, back)
+        screen = Screen.Edit(latest.id, back)
     }
-    fun resolveRecoveryHost(fallback: Host, recovery: NetworkRecovery): Host =
+    fun resolveRecoveryHost(fallback: HostSummary, recovery: NetworkRecovery): HostSummary =
         recovery.targetHostId?.let { id ->
             ((hostsState as? ListState.Ready)?.items ?: hosts).firstOrNull { it.id == id }
         } ?: fallback
     fun openNetworkRecovery(recovery: NetworkRecovery, back: Screen) {
-        recovery.network?.let { entry -> screen = Screen.NetworkEdit(entry.kind, entry, back) }
+        recovery.network?.let { entry -> screen = Screen.NetworkEdit(entry.kind, entry.id, back) }
     }
 
     // Browser results are tied to the current request; returning to the app remains a user action.
@@ -317,45 +347,52 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     }
 
     /** 绑定好 ViewModel 的网络表单：网络页路由与主机编辑的全屏层共用。 */
-    val networkEditor: @Composable (NetworkKind, NetworkEntry?, (String?) -> Unit) -> Unit = { kind, entry, onClose ->
-        NetworkEditScreen(
-            kind = kind,
-            initial = entry,
-            networks = networks,
-            live = networkLive,
-            loginFlows = loginFlows,
-            hostsUsing = vm::hostsUsing,
-            moshHostsUsing = vm::moshHostsUsing,
-            liveSessionsUsing = vm::liveSessionsUsing,
-            onWatch = vm::watchNetworks,
-            onSave = vm::saveNetwork,
-            onLogin = vm::loginTailnet,
-            onReopenLogin = vm::reopenLoginUrl,
-            onCancelLogin = vm::cancelLogin,
-            onLogout = vm::logoutTailnet,
-            onDelete = vm::deleteNetwork,
-            onClose = onClose,
-            networkState = networksState,
-            onRetryNetworks = vm::retryNetworkReads,
-            subscriptions = (subscriptionsState as? ListState.Ready)?.items.orEmpty(),
-            latency = nodeLatency,
-            onTestLatency = { key, e -> vm.testLatency(listOf(key to e)) },
-            onClearLatency = vm::clearLatency,
-            onParseLink = vm::parseNodes,
-        )
+    val networkEditor: @Composable (NetworkKind, String?, (String?) -> Unit) -> Unit = { kind, id, onClose ->
+        val title = if (kind == NetworkKind.TAILSCALE) R.string.network_edit_tailnet else R.string.network_edit_proxy
+        EditorRecord(id, title, vm::networkForEditing, { onClose(null) }) { entry ->
+            NetworkEditScreen(
+                kind = kind,
+                initial = entry,
+                networks = networks,
+                live = networkLive,
+                loginFlows = loginFlows,
+                hostsUsing = vm::hostsUsing,
+                moshHostsUsing = vm::moshHostsUsing,
+                liveSessionsUsing = vm::liveSessionsUsing,
+                onWatch = vm::watchNetworks,
+                onSave = vm::saveNetwork,
+                onLogin = vm::loginTailnet,
+                onReopenLogin = vm::reopenLoginUrl,
+                onCancelLogin = vm::cancelLogin,
+                onLogout = vm::logoutTailnet,
+                onDelete = vm::deleteNetwork,
+                onClose = onClose,
+                networkState = networksState,
+                onRetryNetworks = vm::retryNetworkReads,
+                subscriptions = (subscriptionsState as? ListState.Ready)?.items.orEmpty(),
+                latency = nodeLatency,
+                onTestLatency = { key, e -> vm.testLatency(listOf(key to e)) },
+                onClearLatency = vm::clearLatency,
+                onParseLink = vm::parseNodes,
+            )
+        }
+
     }
-    val keyEditor: @Composable (KeyEntry?, KeyCreateMode, (String?) -> Unit) -> Unit = { entry, mode, onClose ->
-        KeyEditScreen(
-            initial = entry,
-            createMode = mode,
-            keys = keys,
-            keyState = keysState,
-            hostsUsing = vm::hostsUsingKey,
-            onSave = vm::saveKey,
-            onDelete = vm::deleteKey,
-            onRetryKeys = vm::retryNetworkReads,
-            onClose = onClose,
-        )
+
+    val keyEditor: @Composable (String?, KeyCreateMode, (String?) -> Unit) -> Unit = { id, mode, onClose ->
+        EditorRecord(id, R.string.key_edit_title, vm::keyForEditing, { onClose(null) }) { entry ->
+            KeyEditScreen(
+                initial = entry,
+                createMode = mode,
+                keys = keys,
+                keyState = keysState,
+                hostsUsing = vm::hostsUsingKey,
+                onSave = { draft, editing -> vm.saveKey(draft, editing, entry) },
+                onDelete = vm::deleteKey,
+                onRetryKeys = vm::retryNetworkReads,
+                onClose = onClose,
+            )
+        }
     }
 
     // 点后台保活通知：只有一个会话就直接进它，多个就进会话列表；停在文件页的先断开 SFTP。
@@ -381,15 +418,41 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
         vm.consumeOpenSessions()
     }
 
+    // 从其他应用分享来的文件：让用户选一次目标会话（只有一个也要点一下，不按“最近会话”自动外发），
+    // 进入该终端后开始上传，完成时满足条件就插入路径。
+    val shareUpload by vm.shareUpload.collectAsState()
+    // Like notification navigation: wait until an edit or an unsaved file finishes instead of leaving it.
+    val shareBlocked = screen is Screen.Edit || screen is Screen.NetworkEdit || screen is Screen.SubscriptionEdit || screen is Screen.KeyEdit || screen is Screen.SyncSetup ||
+        (screen is Screen.FileViewer && (fileViewerState.dirty || fileViewerState.saving))
+    if (!shareBlocked) shareUpload?.let { request ->
+        key(request) {
+            fun finishShare(destination: Screen) {
+                if (!vm.consumeShareUpload(request)) return
+                if (screen is Screen.Files || screen is Screen.FileViewer) vm.closeFiles()
+                if (destination == Screen.Home) homeTab = HomeTab.Connections
+                screen = destination
+            }
+            ShareTargetSheet(
+                request = request,
+                sessions = sessions,
+                manager = vm.sessions,
+                isCurrent = { vm.shareUpload.value === request },
+                onAccepted = { finishShare(Screen.Terminal(it.id)) },
+                onConnect = { finishShare(Screen.Home) },
+                onDismiss = { vm.consumeShareUpload(request) },
+            )
+        }
+    }
+
     // 系统返回键：二级页回其父；Home 非「连接」分区回「连接」；Home「连接」分区不拦截（退出 app）。
     val backEnabled = screen !is Screen.Edit && screen !is Screen.NetworkEdit && screen !is Screen.SubscriptionEdit && screen !is Screen.KeyEdit && screen !is Screen.SyncSetup &&
         screen !is Screen.FileViewer && (screen !is Screen.Home || homeTab != HomeTab.Connections)
     // 打开文件页：断开旧的（若有）并按新主机建连；显式记录返回落点与可选回写会话。
-    val openSessionFiles: (Host, com.briqt.moke.terminal.TermSession?, String?, Screen) -> Unit = { host, cwdFrom, sendSessionId, back ->
+    val openSessionFiles: (HostSummary, com.briqt.moke.terminal.TermSession?, String?, Screen) -> Unit = { host, cwdFrom, sendSessionId, back ->
         vm.openFiles(host, cwdFrom)
         screen = Screen.Files(host.id, sendSessionId, back)
     }
-    val openHostFiles: (Host) -> Unit = { host ->
+    val openHostFiles: (HostSummary) -> Unit = { host ->
         vm.openHostFiles(host)
         screen = Screen.Files(host.id, null, Screen.Home)
     }
@@ -439,7 +502,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onReorderSessionGroups = { vm.setSessionGroupOrder(it) },
             onToggleSessionGroupCollapse = { vm.toggleSessionGroupCollapsed(it) },
             onAddHost = { screen = Screen.Edit(null) },
-            onEditHost = { screen = Screen.Edit(it) },
+            onEditHost = { screen = Screen.Edit(it.id) },
             onOpenHostFiles = openHostFiles,
             onDuplicateHost = { vm.duplicate(it) },
             onDeleteHost = { vm.delete(it) },
@@ -469,7 +532,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onOpenSync = { screen = Screen.Sync },
             syncSubtitle = syncSubtitle,
             preflight = vm::preflight,
-            onLoginNetwork = { screen = Screen.NetworkEdit(NetworkKind.TAILSCALE, it, Screen.Home) },
+            onLoginNetwork = { screen = Screen.NetworkEdit(NetworkKind.TAILSCALE, it.id, Screen.Home) },
             hostsState = hostsState,
             networkState = networksState,
             onRetryReads = vm::retryNetworkReads,
@@ -480,33 +543,37 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                     RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK -> openNetworkRecovery(recovery, Screen.Home)
                     RecoveryKind.EDIT_HOST -> editHost(resolveRecoveryHost(host, recovery))
                     RecoveryKind.RETRY -> vm.retryNetworkReads()
+                    RecoveryKind.USE_SSH -> Unit
                 }
             },
         )
 
-        is Screen.Edit -> key(s.host?.id ?: "new-host") {
-            HostEditScreen(
-                initial = s.host,
-                allHosts = hosts,
-                onSave = { vm.saveHost(it, editing = s.host != null) },
-                onSaved = { if (screen == s) returnTo(s.back) },
-                onCancel = { if (screen == s) returnTo(s.back) },
-                savedFingerprint = vm::savedFingerprint,
-                onClearFingerprint = vm::clearFingerprint,
-                networks = networks,
-                networkLive = networkLive,
-                networkState = networksState,
-                hostStoreState = hostsState,
-                onRetryNetworks = vm::retryNetworkReads,
-                networkEditor = { kind, initial, onClose -> networkEditor(kind, initial, onClose) },
-                keys = keys,
-                keyState = keysState,
-                keyEditor = { initial, mode, onClose -> keyEditor(initial, mode, onClose) },
-                loadDevices = vm::tailnetDevices,
-                latency = nodeLatency,
-                onTestLatency = { list -> vm.testLatency(list.map { it.id to it }) },
-                subscriptions = (subscriptionsState as? ListState.Ready)?.items.orEmpty(),
-            )
+        is Screen.Edit -> key(s.hostId ?: "new-host") {
+            EditorRecord(s.hostId, R.string.host_edit_title, vm::hostForEditing, { returnTo(s.back) }) { initial ->
+                HostEditScreen(
+                    initial = initial,
+                    allHosts = hosts,
+                    onSave = { vm.saveHost(it, editing = initial != null, original = initial) },
+                    onSaved = { if (screen == s) returnTo(s.back) },
+                    onCancel = { if (screen == s) returnTo(s.back) },
+                    savedFingerprint = { vm.savedFingerprint(it.summary()) },
+                    onClearFingerprint = { host, expected -> vm.clearFingerprint(host.summary(), expected) },
+                    networks = networks,
+                    networkLive = networkLive,
+                    networkState = networksState,
+                    hostStoreState = hostsState,
+                    onRetryNetworks = vm::retryNetworkReads,
+                    networkEditor = { kind, initial, onClose -> networkEditor(kind, initial?.id, onClose) },
+                    keys = keys,
+                    keyState = keysState,
+                    keyEditor = { initial, mode, onClose -> keyEditor(initial?.id, mode, onClose) },
+                    loadDevices = vm::tailnetDevices,
+                    latency = nodeLatency,
+                    onTestLatency = vm::testSavedLatency,
+                    subscriptions = (subscriptionsState as? ListState.Ready)?.items.orEmpty(),
+                )
+            }
+
         }
 
         is Screen.Keys -> KeysScreen(
@@ -514,14 +581,14 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             keyState = keysState,
             hostsUsing = vm::hostsUsingKey,
             onAdd = { mode -> screen = Screen.KeyEdit(null, mode, Screen.Keys) },
-            onOpen = { entry -> screen = Screen.KeyEdit(entry, KeyCreateMode.GENERATE, Screen.Keys) },
+            onOpen = { entry -> screen = Screen.KeyEdit(entry.id, KeyCreateMode.GENERATE, Screen.Keys) },
             onDelete = vm::deleteKey,
             onRetry = vm::retryNetworkReads,
             onBack = { screen = Screen.Home; homeTab = HomeTab.Settings },
         )
 
-        is Screen.KeyEdit -> key(s.entry?.id ?: "new-key-${s.createMode.name}") {
-            keyEditor(s.entry, s.createMode) { if (screen == s) returnTo(s.back) }
+        is Screen.KeyEdit -> key(s.entryId ?: "new-key-${s.createMode.name}") {
+            keyEditor(s.entryId, s.createMode) { if (screen == s) returnTo(s.back) }
         }
 
         is Screen.Networks -> NetworksScreen(
@@ -530,13 +597,13 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             loginFlows = loginFlows,
             onWatch = vm::watchNetworks,
             onAdd = { kind -> screen = Screen.NetworkEdit(kind, null, Screen.Networks) },
-            onOpen = { e -> screen = Screen.NetworkEdit(e.kind, e, Screen.Networks) },
+            onOpen = { e -> screen = Screen.NetworkEdit(e.kind, e.id, Screen.Networks) },
             onBack = { screen = Screen.Home; homeTab = HomeTab.Settings },
             networkState = networksState,
             onRetry = vm::retryNetworkReads,
             subscriptions = subscriptionsState,
             latency = nodeLatency,
-            onTestLatency = { list -> vm.testLatency(list.map { it.id to it }) },
+            onTestLatency = vm::testSavedLatency,
             onAddSubscription = { screen = Screen.SubscriptionEdit(null) },
             onOpenSubscription = { sub -> screen = Screen.SubscriptionEdit(sub) },
         )
@@ -574,27 +641,29 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             onClose = { if (screen == s) screen = Screen.Sync },
         )
 
-        is Screen.SyncBackup -> key(s.backup.name) {
+        is Screen.SyncBackup -> key(s.visit) {
             BackupScreen(
                 backup = s.backup,
                 onDownload = vm.sync::download,
                 onDecrypt = vm.sync::decrypt,
                 onLocalState = vm.sync::localState,
                 onPlan = vm.sync::plan,
-                onApply = { plan, bundle -> vm.applyRestore(s.backup.name, plan, bundle) },
-                onDelete = vm.sync::delete,
-                lastResult = lastRestore?.takeIf { it.first == s.backup.name }?.second,
+                run = restoreRun?.takeIf { it.visit == s.visit },
+                busy = backupOp,
+                onStartRestore = { plan, bundle -> vm.startRestore(s.visit, plan, bundle) },
+                onClearRun = { vm.clearRestore(s.visit) },
+                onDelete = vm::deleteBackup,
                 networkLive = networkLive,
                 loginFlows = loginFlows,
                 onWatchNetworks = vm::watchNetworks,
-                onLogin = { e -> screen = Screen.NetworkEdit(e.kind, e, s) },
-                onDone = { vm.clearLastRestore(); screen = Screen.Sync },
+                onLogin = { e -> screen = Screen.NetworkEdit(e.kind, e.id, s) },
+                onDone = { vm.clearRestore(s.visit); screen = Screen.Sync },
                 onBack = { screen = Screen.Sync },
             )
         }
 
-        is Screen.NetworkEdit -> key(s.entry?.id ?: s.kind.name) {
-            networkEditor(s.kind, s.entry) { if (screen == s) returnTo(s.back) }
+        is Screen.NetworkEdit -> key(s.entryId ?: s.kind.name) {
+            networkEditor(s.kind, s.entryId) { if (screen == s) returnTo(s.back) }
         }
 
         is Screen.Terminal -> {
@@ -637,16 +706,21 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                     DisposableEffect(s.sessionId) {
                         TerminalAlerts.visibleSessionId = s.sessionId
                         TerminalAlerts.cancel(appContext, s.sessionId)
-                        onDispose { if (TerminalAlerts.visibleSessionId == s.sessionId) TerminalAlerts.visibleSessionId = null }
+                        onDispose {
+                            if (TerminalAlerts.visibleSessionId == s.sessionId) TerminalAlerts.visibleSessionId = null
+                            // Leaving the terminal counts as moving on: a pending upload no longer types its paths.
+                            ts.noteUserInput()
+                        }
                     }
-                    val reconnect = {
+                    val reconnectWith = { useSsh: Boolean ->
                         launchSessionRequest("session:${ts.id}", s) {
                             vm.retryNetworkReads()
-                            val newId = vm.reconnectSession(ts)
+                            val newId = vm.reconnectSession(ts, useSsh)
                             if (newId.isNotBlank() && newId != ts.id) vm.closeSession(ts.id)
                             newId
                         }
                     }
+                    val reconnect = { reconnectWith(false) }
                     val editFailedHost = {
                         if (screen === s) {
                             vm.closeSession(ts.id)
@@ -678,7 +752,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         // 连接失败 → 改配置：失败的会话只有一行报错，关掉它，编辑的是主机的**最新**配置
                         // （ts.host 是打开那一刻的快照）。
                         onEditHost = editFailedHost,
-                        onLoginNetwork = { n -> screen = Screen.NetworkEdit(n.kind, n, Screen.Terminal(ts.id)) },
+                        onLoginNetwork = { n -> screen = Screen.NetworkEdit(n.kind, n.id, Screen.Terminal(ts.id)) },
                         onRecover = { recovery ->
                             when (recovery.kind) {
                                 RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK -> openNetworkRecovery(recovery, Screen.Terminal(ts.id))
@@ -688,6 +762,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                                     editHost(target)
                                 }
                                 RecoveryKind.RETRY -> reconnect()
+                                RecoveryKind.USE_SSH -> reconnectWith(true)
                             }
                         },
                         onFontSize = { vm.setFontSize(it) },
@@ -698,12 +773,27 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         onTmuxRefresh = { vm.refreshTmux(ts) },
                         onTmuxNew = { name -> requestSession("session:${ts.id}", s) { vm.tmuxNew(ts, name) } },
                         onEndTmux = { vm.tmuxEndCurrent(ts, it) },
+                        canPreviewPath = remember(ts, hostsState, networksState, keysState, vm.sessions.networkEpoch(ts.network?.id)) {
+                            vm.canPreviewPath(ts)
+                        },
+                        directoryEvidence = { vm.terminalDirectory(ts) },
+                        previewTarget = remember(ts, hostsState, networksState, keysState, vm.sessions.networkEpoch(ts.network?.id)) {
+                            vm.terminalPreviewTarget(ts)
+                        },
+                        onPreviewPath = { path, directory, anchored ->
+                            if (directory != null && (!vm.confirmTerminalDirectory(ts, directory) || !anchored())) {
+                                if (screen === s) {
+                                    android.widget.Toast.makeText(context, R.string.path_directory_changed, android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            } else if (vm.openTerminalPreview(ts, path) { screen === s }) {
+                                screen = Screen.FileViewer.FromTerminal(ts.host.id, s, path)
+                            } else if (screen === s) {
+                                android.widget.Toast.makeText(context, R.string.terminal_preview_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onOpenFiles = { openSessionFiles(ts.host, ts, ts.id, Screen.Terminal(ts.id)) },
-                        pasteImagesAsPath = pasteImagesAsPath,
-                        imageUpload = imageUploads[ts.id],
-                        onUploadImages = { uris, insert -> vm.uploadImages(ts.id, uris, insert) },
-                        onPasteToTerminal = { vm.pasteToTerminal(ts.id, it) },
-                        onCancelImageUpload = { vm.cancelImageUpload(ts.id) },
+                        attachmentUploads = vm.sessions.attachmentUploads,
+                        onPickAttachments = { pickAttachments(ts, it) },
                     )
                     // One visit-scoped owner for automatic choice and explicit management. A query
                     // only updates tmuxState; it can never open another sheet or restore a dismissal.
@@ -719,7 +809,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                         val refresh = { refreshFeedback.refresh { vm.refreshTmux(ts) } }
                         val onPresented = remember(request.serial) { { vm.tmuxSheetPresented(request) } }
                         val viaJump = ts.jumpHost?.let { stringResource(R.string.tmux_via_jump, it.displayName) }.orEmpty()
-                        val targetLabel = tmuxTargetLabel(ts.host.protocol, ts.host.username, ts.host.host, ts.host.port, viaJump)
+                        val targetLabel = tmuxTargetLabel(ts.protocol, ts.host.username, ts.host.host, ts.host.port, viaJump)
                         val pick: suspend (TmuxSelection) -> Boolean = { selection ->
                             requestSession("session:${ts.id}", s) { vm.pickTmuxSession(request, selection) }
                         }
@@ -863,6 +953,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                                 RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK -> openNetworkRecovery(recovery, s)
                                 RecoveryKind.EDIT_HOST -> filesState.host?.let { editHost(resolveRecoveryHost(it, recovery), s) }
                                 RecoveryKind.RETRY -> { vm.retryNetworkReads(); vm.filesRefresh() }
+                                RecoveryKind.USE_SSH -> Unit
                             }
                         } finally { recovering = false }
                     }
@@ -913,7 +1004,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onCreateFile = { name ->
                     val created = vm.filesCreateFile(name)
                     if (created && vm.fileViewerState.value.active && screen == s) {
-                        screen = Screen.FileViewer(s.hostId, s.sessionId, s.back)
+                        screen = Screen.FileViewer.FromFiles(s)
                     }
                     created
                 },
@@ -922,7 +1013,7 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onDelete = { entry -> vm.filesDelete(entry) },
                 onOpenFile = { entry ->
                     vm.openFileViewer(entry)
-                    screen = Screen.FileViewer(s.hostId, s.sessionId, s.back)
+                    screen = Screen.FileViewer.FromFiles(s)
                 },
                 onOpenExternal = { entry -> vm.downloadFileForExternalApp(entry.path, entry.name) },
                 onSort = { vm.setFilesSort(it) },
@@ -930,8 +1021,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onUpload = { vm.uploadHere(it) },
                 onBeforePickUpload = vm::prepareUpload,
                 overwrite = uploadConflict,
-                onOverwriteConfirm = { vm.confirmUploadOverwrite() },
-                onOverwriteCancel = { vm.dismissUploadConflict() },
+                onOverwriteConfirm = { vm.confirmUploadOverwrite(it) },
+                onOverwriteCancel = { vm.dismissUploadConflict(it) },
                 onDownload = { entry ->
                     val saved = treeUri.takeIf { it.isNotBlank() }
                     // 用户自己指定过目录 → 用它；否则默认落「下载/Moke」，不打断
@@ -948,7 +1039,9 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onClearError = { vm.filesClearError() },
                 onLoginNetwork = { n -> recoverFiles(NetworkRecovery(RecoveryKind.LOGIN_NETWORK, n)) },
                 onRecover = recoverFiles,
-                onTaskResume = { vm.resumeTransfer(it) },
+                storage = vm.transfers.storage.collectAsState().value,
+                onRetryStorage = vm.transfers::retryStorage,
+                onTaskResume = vm::resumeTransfer,
                 onTaskCancel = { vm.cancelTransfer(it) },
                 onTaskRemove = { vm.removeTransfer(it) },
                 onClearFinished = { vm.clearFinishedTransfers() },
@@ -963,24 +1056,22 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             val treeUri by vm.downloadTreeUri.collectAsState()
             val viewerScope = rememberCoroutineScope()
             var recovering by remember(s) { mutableStateOf(false) }
-            val parentFiles = Screen.Files(s.hostId, s.sessionId, s.back)
+            val direct = s as? Screen.FileViewer.FromTerminal
+            val recoveryReturn = if (direct == null) s.parent else s
             val recoverFromViewer: (NetworkRecovery) -> Unit = { recovery ->
                 if (!recovering) {
                     recovering = true
                     viewerScope.launch {
                         try {
-                            vm.closeFileViewer()
+                            if (direct == null) vm.closeFileViewer()
                             vm.filesPauseForRecovery()
                             if (screen != s) return@launch
                             when (recovery.kind) {
                                 RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK ->
-                                    openNetworkRecovery(recovery, parentFiles)
+                                    openNetworkRecovery(recovery, recoveryReturn)
                                 RecoveryKind.EDIT_HOST ->
-                                    filesStateTop.host?.let { editHost(resolveRecoveryHost(it, recovery), parentFiles) }
-                                RecoveryKind.RETRY -> {
-                                    vm.retryNetworkReads()
-                                    screen = parentFiles
-                                }
+                                    filesStateTop.host?.let { editHost(resolveRecoveryHost(it, recovery), recoveryReturn) }
+                                RecoveryKind.RETRY, RecoveryKind.USE_SSH -> Unit
                             }
                         } finally {
                             recovering = false
@@ -990,11 +1081,34 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
             }
             FileViewerScreen(
                 state = fileViewerState,
+                hostId = s.hostId,
                 primaryFontId = vm.fonts.effectivePrimaryId(primaryFontId),
                 fallbackFontId = vm.fonts.effectiveFallbackId(fallbackFontId),
                 schemeId = effectiveSchemeId,
                 openFontStream = vm.fonts::openFontStream,
-                onRetry = { vm.retryFileViewer() },
+                onRetry = {
+                    if (!recovering) {
+                        recovering = true
+                        viewerScope.launch {
+                            try {
+                                if (screen !== s) return@launch
+                                if (fileViewerState.recovery?.kind == RecoveryKind.RETRY) vm.retryNetworkReads()
+                                if (direct == null) {
+                                    vm.retryFileViewer(s.hostId)
+                                    return@launch
+                                }
+                                val ts = vm.sessions.get(direct.parent.sessionId)
+                                val retried = ts != null &&
+                                    vm.openTerminalPreview(ts, direct.path, retry = true) { screen === s }
+                                if (!retried && screen === s) {
+                                    android.widget.Toast.makeText(context, R.string.terminal_preview_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            } finally {
+                                recovering = false
+                            }
+                        }
+                    }
+                },
                 onRefresh = { vm.refreshFileViewer() },
                 onContinuePreview = { vm.continueFileViewerPreview() },
                 onCancelLargePreview = { vm.cancelFileViewerLargePreview() },
@@ -1003,8 +1117,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onToggleWrap = { vm.toggleFileViewerWrap() },
                 onEditorState = { dirty, undo, redo -> vm.updateFileViewerEditorState(dirty, undo, redo) },
                 onSave = { content -> vm.saveFileViewerText(content) },
-                onConfirmConflictOverwrite = { vm.confirmFileViewerConflictOverwrite() },
-                onDismissConflict = { vm.dismissFileViewerConflict() },
+                onConfirmConflictOverwrite = { vm.confirmFileViewerConflictOverwrite(it) },
+                onDismissConflict = { vm.dismissFileViewerConflict(it) },
                 onClearSaveError = { vm.clearFileViewerSaveError() },
                 onDownload = { snap ->
                     val saved = treeUri.takeIf { it.isNotBlank() }
@@ -1022,8 +1136,13 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
                 onDownloadExternal = { remotePath, fileName -> vm.downloadFileForExternalApp(remotePath, fileName) },
                 onRecover = recoverFromViewer,
                 onBack = {
-                    vm.closeFileViewer()
-                    screen = parentFiles
+                    if (direct == null) {
+                        vm.closeFileViewer()
+                        screen = s.parent
+                    } else {
+                        vm.closeFiles()
+                        returnTo(direct.parent)
+                    }
                 },
             )
         }
@@ -1098,8 +1217,8 @@ fun MokeApp(vm: MokeViewModel = viewModel()) {
     hostKeyChange?.let { req ->
         HostKeyChangedDialog(
             request = req,
-            onClear = { vm.clearChangedFingerprint(req.target) },
-            onCancel = { vm.dismissHostKeyChange() },
+            onClear = { vm.clearChangedFingerprint(req) },
+            onCancel = { vm.dismissHostKeyChange(req) },
         )
     }
 }
@@ -1196,4 +1315,42 @@ private fun HostKeyChangedDialog(
             }
         },
     )
+}
+
+@Composable
+internal fun <T> EditorRecord(
+    id: String?,
+    title: Int,
+    load: suspend (String) -> StoreResult<T>,
+    close: () -> Unit,
+    content: @Composable (T?) -> Unit,
+) {
+    if (id == null) {
+        content(null)
+        return
+    }
+    var attempt by remember(id) { mutableStateOf(0) }
+    var result by remember(id, attempt) { mutableStateOf<StoreResult<T>?>(null) }
+    LaunchedEffect(id, attempt) { result = load(id) }
+    val record = result
+    if (record is StoreResult.Saved) {
+        content(record.value)
+        return
+    }
+    EditorScaffold(stringResource(title), dirty = false, submitting = false, onLeave = close) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (record is StoreResult.Failed) {
+                Text(stringResource(storeFailureMessage(record.reason)), color = MaterialTheme.colorScheme.error)
+                if (record.reason != StoreFailure.MISSING) {
+                    Button(onClick = { attempt++ }) { Text(stringResource(R.string.action_retry)) }
+                }
+            } else {
+                CircularProgressIndicator()
+            }
+        }
+    }
 }

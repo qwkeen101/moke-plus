@@ -5,16 +5,18 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.view.ViewTreeObserver
 import android.widget.Toast
-import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
-import com.briqt.moke.terminal.ImageUploadProgress
-import com.briqt.moke.terminal.TerminalImages
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.ui.text.style.TextOverflow
-import com.briqt.moke.terminal.TerminalLinks
+import com.briqt.moke.core.uniffi.TextAction
+import com.briqt.moke.core.uniffi.TextEntity
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
+import com.briqt.moke.terminal.ContentSelection
+import com.briqt.moke.terminal.toRowSpans
+import com.briqt.moke.core.uniffi.attachmentInsertion
+import com.briqt.moke.terminal.attach.AttachmentStatus
+import com.briqt.moke.terminal.attach.AttachmentUploads
 import com.briqt.moke.terminal.PortForwards
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.animation.AnimatedVisibility
@@ -53,7 +55,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FormatSize
@@ -69,8 +73,6 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -94,7 +96,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -166,7 +167,7 @@ fun TerminalScreen(
     onClose: () -> Unit,
     onEditHost: () -> Unit,
     /** 连接因网络需要登录而失败时去登录（登录完回到这里，由用户点重连）。 */
-    onLoginNetwork: (com.briqt.moke.data.NetworkEntry) -> Unit = {},
+    onLoginNetwork: (com.briqt.moke.data.NetworkSummary) -> Unit = {},
     onFontSize: (Float) -> Unit,
     onKeyboardMode: (KeyboardMode) -> Unit,
     onToggleExtraKeys: () -> Unit,
@@ -175,21 +176,25 @@ fun TerminalScreen(
     onTmuxRefresh: () -> Unit,
     onTmuxNew: suspend (String) -> Boolean,
     onOpenFiles: () -> Unit,
-    /** 「粘贴图片为路径」：开启时在终端粘贴图片会先上传，再插入远端路径。 */
-    pasteImagesAsPath: Boolean = false,
-    /** 本会话正在进行的图片上传；null 表示没有。 */
-    imageUpload: ImageUploadProgress? = null,
-    /** 上传 [uris] 到服务器，成功后把可插入的路径文本交给 insert。 */
-    onUploadImages: (uris: List<Uri>, insert: (String) -> Unit) -> Unit = { _, _ -> },
-    /** 把文本当作一次粘贴送进终端（会话离线时丢弃）。 */
-    onPasteToTerminal: (String) -> Unit = {},
-    onCancelImageUpload: () -> Unit = {},
+    canPreviewPath: Boolean,
+    /**
+     * Absolute file and, for a relative spelling, the directory evidence it was resolved against with a check
+     * that the pane anchor it was measured from still holds.
+     */
+    onPreviewPath: suspend (String, com.briqt.moke.terminal.TerminalDirectory?, () -> Boolean) -> Unit,
+    /** The connection target a preview reads from, as the app labels it, or null. */
+    previewTarget: String? = null,
+    /** Working directory the session can vouch for without a remote probe, or null. */
+    directoryEvidence: () -> com.briqt.moke.terminal.TerminalDirectory? = { null },
     onEndTmux: suspend (TmuxSelection) -> Boolean = { false },
+    attachmentUploads: AttachmentUploads,
+    onPickAttachments: (images: Boolean) -> Unit,
     onRecover: (NetworkRecovery) -> Unit = { recovery ->
         when (recovery.kind) {
             RecoveryKind.LOGIN_NETWORK, RecoveryKind.VIEW_NETWORK, RecoveryKind.EDIT_NETWORK -> recovery.network?.let(onLoginNetwork)
             RecoveryKind.EDIT_HOST -> onEditHost()
             RecoveryKind.RETRY -> onReconnect()
+            RecoveryKind.USE_SSH -> Unit
         }
     },
 ) {
@@ -205,15 +210,16 @@ fun TerminalScreen(
     val loginNetwork by ts.loginNetwork.collectAsState()
     val recovery by ts.recovery.collectAsState()
     val tmuxState by ts.tmuxState.collectAsState()
-    val observeCurrent = observesCurrentTmux(ts.host.useMosh, ts.host.persistence == SessionPersistence.TMUX, ts.tmuxIntent)
+    val observeCurrent = observesCurrentTmux(ts.usesMosh, ts.host.persistence == SessionPersistence.TMUX, ts.tmuxIntent)
     val endNotice = terminalEndNotice(tmuxState, alive, connectFailed)
     val tmuxRoute = if (ts.jumpHost != null) {
         stringResource(R.string.tmux_via_jump, ts.jumpHost.displayName)
     } else {
         ""
     }
-    val tmuxTargetLabel = tmuxTargetLabel(ts.host.protocol, ts.host.username, ts.host.host, ts.host.port, tmuxRoute)
+    val tmuxTargetLabel = tmuxTargetLabel(ts.protocol, ts.host.username, ts.host.host, ts.host.port, tmuxRoute)
     val showTmux = tmuxSheetVisible
+    var showAttachmentSources by remember(ts) { mutableStateOf(false) }
     var showForwards by remember(ts.id) { mutableStateOf(false) }
     val forwardEntries by (ts.forwards?.entries ?: NO_FORWARDS).collectAsState()
     // 键盘模式选择弹窗 / 关闭会话二次确认弹窗。
@@ -236,6 +242,21 @@ fun TerminalScreen(
     // Plain SSH (including non-POSIX hosts) is not auto-probed. Explicit tmux requests/panels
     // observe only while visible; stopping the UI loop never closes a terminal or its network.
     val lifecycleOwner = LocalLifecycleOwner.current
+    val previewAvailable by rememberUpdatedState(canPreviewPath)
+    val previewPath by rememberUpdatedState(onPreviewPath)
+    val currentDirectory by rememberUpdatedState(directoryEvidence)
+    // Output below the cursor when a pane directory is first seen, while the observation can vouch for the
+    // screen, is taken to be written under it. Every publication is looked at, so an anchor dropped by an
+    // invalidating observation, a resize or leaving the page is taken again only from a newer observation.
+    val panePublished by ts.controller.panePublished.collectAsState()
+    val paneDirectory = remember(tmuxState, panePublished) { directoryEvidence()?.takeIf { it.pane } }
+    LaunchedEffect(ts.id, paneDirectory?.key, paneDirectory?.ready, paneDirectory?.observed?.generation, panePublished) {
+        ts.controller.notePaneDirectory(
+            paneDirectory?.key,
+            paneDirectory?.ready == true,
+            paneDirectory?.observed?.generation ?: 0L,
+        )
+    }
     val refreshTmux by rememberUpdatedState(onTmuxRefresh)
     val pollTmux = dataReady && shouldPollTmux(observeCurrent, showTmux, closeTarget)
     LaunchedEffect(ts.id, lifecycleOwner, pollTmux) {
@@ -250,6 +271,7 @@ fun TerminalScreen(
     // 修饰键三态（一次性/锁定/关）：附加键与面板共用一份状态，并同步给 controller 供 IME 输入使用。
     var mods by remember(ts.id) { mutableStateOf(Modifiers()) }
     val extraKeyConfig = remember(extraKeysLayout) { ExtraKeyLayout.parseConfig(extraKeysLayout) }
+    val panelKeys = remember(extraKeyConfig) { panelSections(extraKeyConfig) }
     val extraKeyRows = remember(extraKeyConfig) { ExtraKeyLayout.rows(extraKeyConfig) }
     // 全键盘面板是否展开（浮在终端之上，不挤压终端 → 不触发远端 resize）。
     var panelOpen by remember(ts.id) { mutableStateOf(false) }
@@ -270,57 +292,31 @@ fun TerminalScreen(
     // 当前滚屏位置（0 = 底部）：翻进历史时给一个「跳到底部」入口。
     // 此前回到底部只有两条路——反复滑，或随便敲个键（那会真的把字节发给远端）。
     var topRow by remember(ts.id) { mutableIntStateOf(0) }
-    // 单击命中的链接：非空即显示底部操作条（打开 / 复制），一段时间不操作自动收起。
-    var tappedLink by remember(ts.id) { mutableStateOf<String?>(null) }
+    // 链接或路径的菜单：单击链接弹出（从未触碰时一段时间后自动收起）；长按选中时随选区存在。
+    var entityMenu by remember(ts.id) { mutableStateOf<EntityMenuState?>(null) }
+    var boundSelectionOwner by remember(ts.id) { mutableStateOf<ContentSelection?>(null) }
+    var searchBarHeightPx by remember(ts.id) { mutableIntStateOf(0) }
+    var attachmentHeightPx by remember(ts.id) { mutableIntStateOf(0) }
+    var viewportHeightPx by remember(ts.id) { mutableIntStateOf(0) }
     // 再点同一个链接也要重新计时。
     var linkTapAt by remember(ts.id) { mutableLongStateOf(0L) }
-    LaunchedEffect(tappedLink, linkTapAt) {
-        if (tappedLink != null) { delay(LINK_BAR_VISIBLE_MS); tappedLink = null }
+    // Once the user reads, scrolls or picks in the menu it stays until they close it or act.
+    var entityMenuTouched by remember(ts.id) { mutableStateOf(false) }
+    LaunchedEffect(entityMenu, linkTapAt, entityMenuTouched) {
+        if (entityMenu?.bound == false && !entityMenuTouched) { delay(LINK_BAR_VISIBLE_MS); entityMenu = null }
     }
 
     val controller = ts.controller
     val scope = rememberCoroutineScope()
-    val currentUploadImages by rememberUpdatedState(onUploadImages)
-    val currentPasteToTerminal by rememberUpdatedState(onPasteToTerminal)
-    // 粘贴图片：长按菜单「粘贴」与鼠标中键都经过 controller；Telnet 没有 SFTP，只提示，
-    // 也不把 content:// 链接当文字粘进去。设置关闭时不接手，粘贴照旧。
-    DisposableEffect(controller, pasteImagesAsPath) {
-        val handler: ((List<Uri>) -> Boolean)? = if (!pasteImagesAsPath) null else ({ uris ->
-            if (ts.host.isTelnet) {
-                Toast.makeText(context, R.string.image_upload_telnet, Toast.LENGTH_SHORT).show()
-            } else {
-                currentUploadImages(uris) { text -> currentPasteToTerminal(text) }
-            }
-            true
-        })
-        controller.onPasteImages = handler
-        onDispose { if (controller.onPasteImages === handler) controller.onPasteImages = null }
-    }
-    // 选图片上传：系统照片选择器（无需存储权限）。两个入口共用——「文本」输入里的图片按钮把路径追加到草稿，
-    // 附加键「图片」把路径粘进终端。去向存成可保存状态：选图期间 Activity 可能重建。
-    var pickIntoComposer by rememberSaveable(ts.id) { mutableStateOf(true) }
-    val pickImages = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(TerminalImages.PICK_LIMIT),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            if (pickIntoComposer) {
-                currentUploadImages(uris) { text -> composerText = TerminalImages.appendToDraft(composerText, text) }
-            } else {
-                currentUploadImages(uris) { text -> currentPasteToTerminal(text) }
-            }
-        }
-    }
-    val pickImage: (intoComposer: Boolean) -> Unit = { intoComposer ->
-        if (ts.host.isTelnet) {
-            Toast.makeText(context, R.string.image_upload_telnet, Toast.LENGTH_SHORT).show()
-        } else {
-            pickIntoComposer = intoComposer
-            pickImages.launch(
-                PickVisualMediaRequest.Builder()
-                    .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    .build(),
-            )
-        }
+    // moke plus：「文本」输入框开着时传完的文件（输入框底下的图片按钮、或这期间的粘贴），路径追加到草稿末尾，
+    // 和文字一起发送。输入框开着时终端输入是挡住的，上游本来就不会自动插进终端，只会留一张回执。
+    val attachmentNow by ts.attachments.collectAsState()
+    val composerOpenNow by rememberUpdatedState(showComposer)
+    LaunchedEffect(attachmentNow) {
+        val done = attachmentNow as? AttachmentStatus.Uploaded ?: return@LaunchedEffect
+        if (!composerOpenNow || done.inserted) return@LaunchedEffect
+        composerText = appendToDraft(composerText, attachmentInsertion(done.paths))
+        attachmentUploads.dismiss(ts, done)
     }
     // View 按会话 id 记忆：切换会话得到全新 View，attach 到既有 session 后滚屏/连接保留。
     val view = remember(ts.id) { TerminalView(context, null) }
@@ -336,9 +332,17 @@ fun TerminalScreen(
     val imeVisible = WindowInsets.isImeVisible
     val imeInset = (WindowInsets.ime.getBottom(LocalDensity.current) -
         WindowInsets.navigationBars.getBottom(LocalDensity.current)).coerceAtLeast(0)
-    val ownsInputWindow = !showTmux && !showForwards && !showTitleDialog && !showKeyboardModeDialog &&
-        !showInputDialog && !showSwipeDialog && !showTelnetCharsetDialog && !showTelnetBackspaceDialog &&
-        closeTarget == null && !showNewTmux && view.isAttachedToWindow
+    val dialogOpen = showTmux || showForwards || showTitleDialog || showKeyboardModeDialog ||
+        showInputDialog || showSwipeDialog || showTelnetCharsetDialog || showTelnetBackspaceDialog ||
+        closeTarget != null || showNewTmux
+    val ownsInputWindow = !dialogOpen && view.isAttachedToWindow
+    // A system picker temporarily takes window focus without changing the terminal's input target.
+    val nonSelectionInputBlocked by rememberUpdatedState(dialogOpen || showComposer || searchOpen)
+    val inputBlocked = dialogOpen || showComposer || searchOpen || selectingText || entityMenu != null
+    DisposableEffect(ts, inputBlocked) {
+        ts.attachmentInputTracker.setBlocked(inputBlocked)
+        onDispose { ts.attachmentInputTracker.setBlocked(false) }
+    }
     LaunchedEffect(ts.id, inputBudget, imeInset, imeVisible, ownsInputWindow, windowFocused, inputAttempt) {
         when (imeFallback.update(imeInset, ownsInputWindow, inputBudget, imeVisible, windowFocused)) {
             TerminalImeAction.HIDE -> {
@@ -359,7 +363,9 @@ fun TerminalScreen(
     }
 
     DisposableEffect(ts.id, composeView) {
-        val focusObserver = ViewTreeObserver.OnWindowFocusChangeListener { windowFocused = it }
+        val focusObserver = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            windowFocused = focused
+        }
         composeView.viewTreeObserver.addOnWindowFocusChangeListener(focusObserver)
         controller.view = view
         controller.onKeyboardRequest = requestKeyboard
@@ -373,6 +379,8 @@ fun TerminalScreen(
         controller.keyboardMode = keyboardMode
         view.setMokeScrollMode(swipeMode.ordinal)
         view.mokeOnUserInput = Runnable {
+            ts.noteUserInput()
+            if (entityMenu?.bound == false) entityMenu = null
             swipeMode = ScrollMode.SMART
             view.setMokeScrollMode(ScrollMode.SMART.ordinal)
         }
@@ -392,9 +400,82 @@ fun TerminalScreen(
         // controller 比这个页面活得久：离开时亮着的 Ctrl/Alt 会留在 controller 里，而回来时 mods 是新的，
         // 键上不亮、下一次输入却被加上修饰。进页面时以界面状态为准。
         syncMods(controller, mods)
-        controller.onLinkTapped = { url -> tappedLink = url; linkTapAt = android.os.SystemClock.elapsedRealtime() }
+        var openingContent: kotlinx.coroutines.Job? = null
+        controller.selectionSessionId = ts.id
+        controller.canPreviewPath = { previewAvailable }
+        controller.canForwardLink = { ts.forwards != null && ts.alive.value }
+        controller.directoryEvidence = { currentDirectory() }
+        // A tap during a selection only ends the selection (the view does not report it as a tap).
+        controller.onLinkTapped = { link ->
+            panelOpen = false
+            entityMenu = EntityMenuState(
+                selection = link,
+                bound = false,
+            )
+            entityMenuTouched = false
+            linkTapAt = android.os.SystemClock.elapsedRealtime()
+        }
+        controller.onEntitySelected = { selected ->
+            panelOpen = false
+            boundSelectionOwner = selected
+            entityMenu = EntityMenuState(
+                selection = selected,
+                bound = true,
+            )
+            entityMenuTouched = false
+        }
+        controller.onEntityReleased = { selected ->
+            if (boundSelectionOwner === selected) boundSelectionOwner = null
+            if (entityMenu?.selection === selected) entityMenu = null
+        }
+        view.onSelectionFrame = Runnable {
+            entityMenu?.let { menu ->
+                if (!controller.current(menu.selection)) {
+                    entityMenu = null
+                } else {
+                    menu.session.syncHit(menu.selection.hit)
+                }
+            }
+        }
+        controller.onContentAction = { action, selected, choice ->
+            openingContent?.cancel()
+            val url = choice?.url ?: selected.hit.copyText
+            if (action == TextAction.PREVIEW) {
+                val file = selected.hit.path?.resolved
+                if (file != null) {
+                    val relative = selected.hit.entity == TextEntity.RELATIVE_PATH
+                    val directory = selected.evidence.source.takeIf { relative }
+                    val evidence = selected.evidence
+                    val anchored = { directory?.pane != true || controller.anchorHolds(evidence) }
+                    openingContent = scope.launch { previewPath(file, directory, anchored) }
+                }
+            }
+            if (action == TextAction.OPEN) openUrl(context, url)
+            if (action == TextAction.FORWARD_OPEN) {
+                val endpoint = choice?.forward ?: selected.hit.forward
+                val forwards = ts.forwards
+                if (endpoint != null && forwards != null) {
+                    val target = PortForwards.Target(endpoint.port.toInt(), endpoint.host)
+                    openingContent = scope.launch {
+                        val local = withContext(Dispatchers.IO) { forwards.start(target) }
+                        if (controller.view === view && ts.alive.value) {
+                            if (local != null) openUrl(context, PortForwards.rewriteToLocal(url, local))
+                            else Toast.makeText(context, resources.getString(R.string.fwd_open_failed, target.port), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
         selectingText = view.isSelectingText
-        controller.onCopyModeChanged = { active -> selectingText = active }
+        controller.onCopyModeChanged = { active ->
+            selectingText = active
+            if (!active) boundSelectionOwner = null
+            // A tapped link's menu yields to a new selection; a selection's menu ends with it.
+            if (entityMenu?.bound != active) entityMenu = null
+            if (!active && !nonSelectionInputBlocked && entityMenu == null) {
+                ts.attachmentInputTracker.setBlocked(false)
+            }
+        }
         // 终端底色必须由 View 自己铺：vendored TerminalRenderer 只在"单元格背景 ≠ 调色板默认背景"时
         // 才画矩形，默认背景那片区域完全不画 → 露出的是 View/窗口背景。此前应用恒深色才碰巧看着对，
         // 一旦浅色主题（或选了 Nord 这类非纯黑方案）就会串色。
@@ -412,10 +493,20 @@ fun TerminalScreen(
                 controller.view = null
                 controller.onFontSizeSp = null
                 controller.onModifiersConsumed = null
+                controller.selectionSessionId = null
+                controller.onContentAction = null
+                controller.canForwardLink = { false }
+                controller.canPreviewPath = { false }
+                controller.directoryEvidence = { null }
                 controller.onLinkTapped = null
+                controller.onEntitySelected = null
+                controller.onEntityReleased = null
                 controller.onKeyboardRequest = null
                 controller.onCopyModeChanged = null
+                controller.forgetPaneDirectory()
             }
+            openingContent?.cancel()
+            view.onSelectionFrame = null
             view.mokeCancelScroll()
             view.clearMokeSearch()
             view.mokeSearchListener = null
@@ -518,7 +609,7 @@ fun TerminalScreen(
         val reachableMods = buildSet {
             flat.filterIsInstance<ExtraKey.Mod>().forEach { add(it.kind) }
             if (hasPanelTrigger) {
-                panelSections(extraKeysLayout).flatMap { it.rows.flatten() }
+                panelKeys.flatMap { it.rows.flatten() }
                     .filterIsInstance<ExtraKey.Mod>()
                     .forEach { add(it.kind) }
             }
@@ -544,19 +635,64 @@ fun TerminalScreen(
         view.requestFocus()
     }
     LaunchedEffect(ts.id, searchOpen, searchQuery) {
+        if (!searchOpen) searchBarHeightPx = 0
         view.setMokeSearchQuery(if (searchOpen) searchQuery else "")
     }
+    // Keep TerminalView's bound entity selection and single-tap highlight synchronized with entityMenu,
+    // so clearing entityMenu (for example when opening Search) never leaves orphan selection handles.
+    LaunchedEffect(entityMenu, entityMenu?.session?.choice, entityMenu?.session?.hit) {
+        val current = entityMenu
+        if (current == null) {
+            view.setTapHighlightSpans(null)
+            if (boundSelectionOwner != null) {
+                boundSelectionOwner = null
+                if (view.isSelectingText) view.dismissTextSelectionMode()
+            }
+        } else if (current.bound) {
+            boundSelectionOwner = current.selection
+            view.setTapHighlightSpans(null)
+        } else {
+            if (boundSelectionOwner != null) {
+                boundSelectionOwner = null
+                if (view.isSelectingText) view.dismissTextSelectionMode()
+            }
+            view.setTapHighlightSpans(current.session.activeSpans.toRowSpans())
+        }
+    }
+    LaunchedEffect(windowFocused) {
+        if (windowFocused) {
+            view.validateSelectionContent()
+            entityMenu?.let { menu ->
+                if (!controller.current(menu.selection)) {
+                    entityMenu = null
+                } else {
+                    menu.session.syncHit(menu.selection.hit)
+                }
+            }
+        }
+    }
     // 返回键先收起浮在终端上的东西，再离开终端页。
-    BackHandler(enabled = selectingText || tappedLink != null || panelOpen || searchOpen) {
+    BackHandler(enabled = selectingText || entityMenu != null || panelOpen || searchOpen) {
         when {
             selectingText -> {
                 view.dismissTextSelectionMode()
                 selectingText = view.isSelectingText
             }
-            tappedLink != null -> tappedLink = null
+            entityMenu != null -> entityMenu = null
             panelOpen -> panelOpen = false
             searchOpen -> closeSearch()
         }
+    }
+
+    if (showAttachmentSources) {
+        AttachmentSourceSheet(
+            ts, attachmentUploads, tmuxTargetLabel,
+            onChoose = { images ->
+                showAttachmentSources = false
+                onPickAttachments(images)
+            },
+            onDismiss = { showAttachmentSources = false },
+        )
     }
 
     Scaffold(
@@ -564,8 +700,12 @@ fun TerminalScreen(
         topBar = {
             // 单行顶栏：会话名、协议、延迟排在同一行。状态栏保持可见。
             TerminalTopBar(
+                sessionKey = ts.id,
+                controller = controller,
+                canSendPaste = alive && !connectFailed && !dialogOpen && !showComposer && !searchOpen &&
+                    controller.view === view && view.currentSession === ts.session,
                 title = title,
-                protocol = ts.host.protocol,
+                protocol = ts.protocol,
                 isTelnet = ts.host.isTelnet,
                 alive = alive,
                 fontSizeSp = fontSizeSp,
@@ -574,10 +714,24 @@ fun TerminalScreen(
                 onOpenTmux = { keyboard?.hide(); onOpenTmux() },
                 forwardCount = forwardEntries.size,
                 onOpenForwards = { keyboard?.hide(); showForwards = true },
+                onPaste = { expectedUpload, token ->
+                    if (alive && !connectFailed && !nonSelectionInputBlocked &&
+                        controller.view === view && view.currentSession === ts.session
+                    ) {
+                        boundSelectionOwner = null
+                        entityMenu = null
+                        view.setTapHighlightSpans(null)
+                        if (view.isSelectingText) view.dismissTextSelectionMode()
+                        selectingText = view.isSelectingText
+                        ts.attachmentInputTracker.setBlocked(false)
+                        controller.pasteFromMenu(ts.session, expectedUpload, token)
+                    }
+                },
+                onUpload = if (ts.keepAliveEligible) ({ keyboard?.hide(); showAttachmentSources = true }) else null,
                 onOpenSearch = {
                     panelOpen = false
                     showComposer = false
-                    tappedLink = null
+                    entityMenu = null
                     searchOpen = true
                     searchFocusToken++
                 },
@@ -607,73 +761,177 @@ fun TerminalScreen(
                     .fillMaxWidth()
                     .background(Color(schemeBgColor(schemeId))),
             ) {
-                Box(
+                val attachment by ts.attachments.collectAsState()
+                val hasAttachment = attachment != null
+                LaunchedEffect(hasAttachment) {
+                    if (!hasAttachment) attachmentHeightPx = 0
+                }
+                val entityAnchorsTop = entityMenu?.let { menu ->
+                    entityMenuAnchorsTop(
+                        spans = menu.session.activeSpans,
+                        topRow = topRow,
+                        visibleRows = view.mEmulator?.mRows ?: 0,
+                    )
+                }
+                val attachmentIsAtTop = attachment?.let { status ->
+                    attachmentAtTop(
+                        status = status,
+                        bottomOccupied = panelOpen,
+                        topRow = topRow,
+                        cursorAtBottom = view.mEmulator?.let { it.cursorRow == it.mRows - 1 } == true,
+                        entityAnchorsTop = entityAnchorsTop,
+                    )
+                } == true
+                TerminalViewport(
                     modifier = Modifier
                         .fillMaxSize()
-                        .windowInsetsPadding(horizontalCutout),
-                ) {
-                    AndroidView(
-                        factory = { view },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    if (searchOpen) {
-                        TerminalSearchBar(
-                            query = searchQuery,
-                            current = searchCurrent,
-                            total = searchTotal,
-                            focusToken = searchFocusToken,
-                            onQueryChange = { searchQuery = it },
-                            onPrev = { view.findMokeSearchPrev() },
-                            onNext = { view.findMokeSearchNext() },
-                            onClose = ::closeSearch,
-                            onRequestKeyboard = requestKeyboard,
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .windowInsetsPadding(horizontalCutout)
+                        .onSizeChanged { viewportHeightPx = it.height },
+                    hasAttachment = hasAttachment,
+                    terminal = {
+                        AndroidView(
+                            factory = { view },
+                            modifier = Modifier.fillMaxSize(),
                         )
-                    }
-                    // 缩放提示浮层：字号 + 百分比，非默认给「恢复默认」。
-                    if (!searchOpen) {
-                        zoomHintSp?.let { sp ->
-                            ZoomHint(
-                                sp = sp,
-                                onResetDefault = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+                        // 缩放提示浮层：字号 + 百分比，非默认给「恢复默认」。
+                        if (!searchOpen && !hasAttachment) {
+                            zoomHintSp?.let { sp ->
+                                ZoomHint(
+                                    sp = sp,
+                                    onResetDefault = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
+                                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+                                )
+                            }
+                        }
+                        // 「跳到底部」：只在真的翻进历史时出现。翻到几百行深处后，回底部原本只能反复滑动，
+                        // 或者随便敲个键——但敲键会把字节真发给远端，在别人的 shell 里不是无害动作。
+                        JumpToBottomButton(
+                            visible = topRow < 0 && !panelOpen && !showComposer && entityMenu == null,
+                            onClick = { controller.scrollToBottom() },
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp),
+                        )
+                        if (!hasAttachment && swipeMode != ScrollMode.SMART && zoomHintSp == null && !searchOpen && !panelOpen && !showComposer && entityMenu == null) {
+                            TemporarySwipeHint(
+                                mode = swipeMode,
+                                onAutomatic = {
+                                    swipeMode = ScrollMode.SMART
+                                    view.setMokeScrollMode(ScrollMode.SMART.ordinal)
+                                },
+                                modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
                             )
                         }
-                    }
-                    // 「跳到底部」：只在真的翻进历史时出现。翻到几百行深处后，回底部原本只能反复滑动，
-                    // 或者随便敲个键——但敲键会把字节真发给远端，在别人的 shell 里不是无害动作。
-                    JumpToBottomButton(
-                        visible = topRow < 0 && !panelOpen && !showComposer && tappedLink == null,
-                        onClick = { controller.scrollToBottom() },
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp),
-                    )
-                    // 图片上传进度：浮在终端上，不改变终端行数（否则远端会收到 SIGWINCH 整屏重绘）。
-                    imageUpload?.let { progress ->
-                        ImageUploadChip(
-                            progress = progress,
-                            onCancel = onCancelImageUpload,
-                            modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 12.dp),
-                        )
-                    }
-                    if (swipeMode != ScrollMode.SMART && zoomHintSp == null && !searchOpen && !panelOpen && !showComposer && tappedLink == null) {
-                        TemporarySwipeHint(
-                            mode = swipeMode,
-                            onAutomatic = {
-                                swipeMode = ScrollMode.SMART
-                                view.setMokeScrollMode(ScrollMode.SMART.ordinal)
-                            },
-                            modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
-                        )
-                    }
+                    },
+                    search = {
+                        if (searchOpen) {
+                            TerminalSearchBar(
+                                query = searchQuery,
+                                current = searchCurrent,
+                                total = searchTotal,
+                                focusToken = searchFocusToken,
+                                onQueryChange = { searchQuery = it },
+                                onPrev = { view.findMokeSearchPrev() },
+                                onNext = { view.findMokeSearchNext() },
+                                onClose = ::closeSearch,
+                                onRequestKeyboard = requestKeyboard,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .onSizeChanged { searchBarHeightPx = it.height },
+                            )
+                        }
+                    },
+                    attachment = {
+                        val status = attachment
+                        if (status != null) {
+                            AttachmentOverlay(
+                                ts, attachmentUploads, status,
+                                canInsert = alive && dataReady && !connectFailed,
+                                focused = windowFocused,
+                                modifier = Modifier.align(if (attachmentIsAtTop) Alignment.TopCenter else Alignment.BottomCenter)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .onSizeChanged { attachmentHeightPx = it.height },
+                            )
+                        }
+                    },
+                    entity = {
+                        // 单击或长按命中链接/路径后的操作卡：画在面板与附件层之上，且与附件浮层优先对侧停靠。
+                        entityMenu?.let { menu ->
+                            val link = menu.selection
+                            val session = menu.session
+                            val hit = session.hit
+                            val anchorTop = entityAnchorsTop ?: true
+                            val stackedTopObstacle = searchOpen || (anchorTop && hasAttachment && attachmentIsAtTop)
+                            val topClearanceDp = with(LocalDensity.current) {
+                                val searchDp = if (searchOpen) {
+                                    if (searchBarHeightPx > 0) searchBarHeightPx.toDp() else 58.dp
+                                } else 0.dp
+                                val attachDp = if (anchorTop && hasAttachment && attachmentIsAtTop) {
+                                    (if (attachmentHeightPx > 0) attachmentHeightPx.toDp() else 52.dp) + 8.dp
+                                } else 0.dp
+                                entityMenuSearchClearance(
+                                    searchOpen = stackedTopObstacle,
+                                    searchBarHeight = searchDp + attachDp,
+                                    viewportHeight = if (viewportHeightPx > 0) viewportHeightPx.toDp() else 0.dp,
+                                )
+                            }
+                            val bottomClearanceDp = with(LocalDensity.current) {
+                                if (!anchorTop && hasAttachment && !attachmentIsAtTop) {
+                                    val attachDp = if (attachmentHeightPx > 0) attachmentHeightPx.toDp() else 52.dp
+                                    entityMenuSearchClearance(
+                                        searchOpen = true,
+                                        searchBarHeight = attachDp,
+                                        viewportHeight = if (viewportHeightPx > 0) viewportHeightPx.toDp() else 0.dp,
+                                    )
+                                } else 12.dp
+                            }
+                            fun close() {
+                                if (entityMenu !== menu) return
+                                boundSelectionOwner = null
+                                entityMenu = null
+                                view.setTapHighlightSpans(null)
+                                if (menu.bound && view.isSelectingText) view.dismissTextSelectionMode()
+                            }
+                            EntityActionMenu(
+                                session = session,
+                                alive = alive,
+                                previewTarget = previewTarget,
+                                onChoiceChanged = { choice ->
+                                    if (entityMenu === menu) {
+                                        if (menu.bound) {
+                                            controller.updateEntitySelection(link, choice)
+                                        } else {
+                                            view.setTapHighlightSpans(session.activeSpans.toRowSpans())
+                                        }
+                                    }
+                                },
+                                onInteract = { entityMenuTouched = true },
+                                directoryUnknown = hit.entity == TextEntity.RELATIVE_PATH &&
+                                    hit.path?.resolved == null && previewAvailable,
+                                onAction = { action, choice ->
+                                    if (entityMenu === menu) {
+                                        close()
+                                        controller.performContentAction(action, link, choice)
+                                    }
+                                },
+                                onDismiss = ::close,
+                                modifier = if (anchorTop) {
+                                    Modifier.align(Alignment.TopCenter)
+                                        .padding(start = 12.dp, end = 12.dp, top = topClearanceDp, bottom = 8.dp)
+                                } else {
+                                    Modifier.align(Alignment.BottomCenter)
+                                        .padding(start = 12.dp, end = 12.dp, top = topClearanceDp, bottom = bottomClearanceDp)
+                                },
+                            )
+                        }
+                    },
+                ) {
                     // 全键盘面板：**浮在终端上**而不是插进 Column——插进去会改变终端行数，
                     // 每次展开/收起都触发远端 SIGWINCH，全屏 TUI 会整屏重绘。
                     // 只对"整块从下方滑入/滑出"做动画：面板自身高度恒定，动画期间没有内容重排，
                     // 因此不会出现 rc.2 那种边框与内容各走各的。
                     KeyboardPanelOverlay(
                         visible = panelOpen && extraKeysVisible && !showComposer,
-                        sections = remember(extraKeysLayout) { panelSections(extraKeysLayout) },
+                        sections = panelKeys,
                         mods = mods,
                         keyHeight = extraKeyConfig.height,
                         onKey = { key -> mods = sendKey(ts, controller, mods, key) },
@@ -684,44 +942,14 @@ fun TerminalScreen(
                                 panelOpen = false
                                 showComposer = true
                             } else if (id == ACTION_IMAGE) {
+                                // moke plus：「图片」键直接打开照片选择器，走上游的附件上传（/tmp/moke-<用户名>）。
                                 panelOpen = false
-                                pickImage(false)
+                                onPickAttachments(true)
                             }
                         },
                         onDismiss = { panelOpen = false },
                         modifier = Modifier.align(Alignment.BottomCenter),
                     )
-                    // 单击命中链接后的操作条：一步可达，但不直接跳走（误触一下就离开终端太粗暴）。
-                    // 画在面板之后：面板开着时点链接，操作条不能被盖住。
-                    tappedLink?.let { url ->
-                        LinkActionBar(
-                            url = url,
-                            onOpen = if (TerminalLinks.isLocal(url)) null else {
-                                { tappedLink = null; openUrl(context, url) }
-                            },
-                            // 本机链接：先把远端端口转到手机，再打开改写后的地址（一步完成，转发会留在面板里）。
-                            onForwardOpen = run {
-                                val forwards = ts.forwards
-                                val target = PortForwards.targetOf(url)
-                                if (forwards == null || target == null || !alive) null else {
-                                    {
-                                        tappedLink = null
-                                        scope.launch {
-                                            val local = withContext(Dispatchers.IO) { forwards.start(target) }
-                                            if (local != null) {
-                                                openUrl(context, PortForwards.rewriteToLocal(url, local))
-                                            } else {
-                                                Toast.makeText(context, resources.getString(R.string.fwd_open_failed, target.port), Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            onCopy = { tappedLink = null; copyText(context, url) },
-                            onDismiss = { tappedLink = null },
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                        )
-                    }
                 }
             }
 
@@ -760,7 +988,7 @@ fun TerminalScreen(
                             } else if (canReconnectFromNotice(endNotice)) {
                                 // Unknown connection loss is reconnectable, but is not proof of recovered work.
                                 if (connectFailed && action != null && action.kind != RecoveryKind.RETRY) {
-                                    TextButton(onClick = { onRecover(action) }) { Text(stringResource(recoveryActionLabel(action))) }
+                                    TextButton(onClick = { onRecover(action) }) { Text(stringResource(recoveryActionLabel(action, ts.host.id))) }
                                 }
                                 if (endedInBackground && !ignoringBatteryOptimizations) {
                                     TextButton(onClick = { BackgroundKeepalive.requestIgnoreBatteryOptimizations(context) }) {
@@ -789,8 +1017,8 @@ fun TerminalScreen(
                     value = composerText,
                     onValueChange = { composerText = it },
                     onDismiss = { showComposer = false; controller.showKeyboard() },
-                    onPickImage = if (ts.host.isTelnet) null else ({ pickImage(true) }),
-                    imageUploading = imageUpload != null,
+                    onPickImage = if (ts.host.isTelnet) null else ({ onPickAttachments(true) }),
+                    imageUploading = attachmentNow is AttachmentStatus.Uploading,
                     onSend = { text, appendEnter ->
                         composerText = ""      // 发送后清空草稿
                         showComposer = false
@@ -824,7 +1052,7 @@ fun TerminalScreen(
                             ACTION_PANEL -> panelOpen = !panelOpen
                             ACTION_IMAGE -> {
                                 panelOpen = false
-                                pickImage(false)
+                                onPickAttachments(true)
                             }
                         }
                     },
@@ -1022,6 +1250,9 @@ fun fmtFontSize(sp: Float): String =
  */
 @Composable
 private fun TerminalTopBar(
+    sessionKey: Any,
+    controller: TerminalController,
+    canSendPaste: Boolean,
     title: String,
     protocol: String,
     isTelnet: Boolean,
@@ -1032,7 +1263,9 @@ private fun TerminalTopBar(
     onOpenTmux: () -> Unit,
     forwardCount: Int,
     onOpenForwards: () -> Unit,
+    onPaste: (Boolean, TerminalController.PasteConsentToken?) -> Unit,
     onOpenSearch: () -> Unit,
+    onUpload: (() -> Unit)?,
     onFontSize: (Float) -> Unit,
     onInput: () -> Unit,
     onToggleExtraKeys: () -> Unit,
@@ -1115,108 +1348,261 @@ private fun TerminalTopBar(
                 }
             }
             // 右上角折叠菜单：会话工具 · 视图与输入 · 关闭连接（三组两分隔线，交互原则 P5）。
-            var menuOpen by remember { mutableStateOf(false) }
-            Box {
-                IconButton(onClick = { menuOpen = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.action_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            TerminalTopBarOverflowMenu(
+                sessionKey = sessionKey,
+                controller = controller,
+                canSendPaste = canSendPaste,
+                isTelnet = isTelnet,
+                fontSizeSp = fontSizeSp,
+                extraKeysVisible = extraKeysVisible,
+                onPaste = onPaste,
+                onOpenSearch = onOpenSearch,
+                onUpload = onUpload,
+                onOpenForwards = onOpenForwards,
+                onSetTitle = onSetTitle,
+                onFontSize = onFontSize,
+                onInput = onInput,
+                onToggleExtraKeys = onToggleExtraKeys,
+                onClose = onClose,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun TerminalTopBarOverflowMenu(
+    sessionKey: Any,
+    controller: TerminalController,
+    canSendPaste: Boolean,
+    isTelnet: Boolean,
+    fontSizeSp: Float,
+    extraKeysVisible: Boolean,
+    onPaste: (Boolean, TerminalController.PasteConsentToken?) -> Unit,
+    onOpenSearch: () -> Unit = {},
+    onUpload: (() -> Unit)? = null,
+    onOpenForwards: () -> Unit = {},
+    onSetTitle: () -> Unit = {},
+    onFontSize: (Float) -> Unit = {},
+    onInput: () -> Unit = {},
+    onToggleExtraKeys: () -> Unit = {},
+    onClose: () -> Unit = {},
+) {
+    val hostView = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val clipVersion by controller.clipboardVersion.collectAsState()
+    var menuOpen by remember(sessionKey, controller) { mutableStateOf(false) }
+    var pasteSession by remember(sessionKey, controller) {
+        mutableStateOf<TerminalController.BoundPasteSession?>(null)
+    }
+    fun openMenu() {
+        pasteSession?.revoke()
+        pasteSession = controller.createBoundPasteSession(
+            bound = true,
+            initiallyFocused = hostView.hasWindowFocus(),
+            awaitPopupFocus = true,
+        )
+        menuOpen = true
+    }
+    fun closeMenu() {
+        menuOpen = false
+        pasteSession?.revoke()
+        pasteSession = null
+    }
+    DisposableEffect(sessionKey, controller, lifecycleOwner, hostView) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+            ) {
+                pasteSession?.revoke()
+            }
+        }
+        val hostFocusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            pasteSession?.onHostFocusChanged(focused)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (hostView.viewTreeObserver.isAlive) {
+            hostView.viewTreeObserver.addOnWindowFocusChangeListener(hostFocusListener)
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (hostView.viewTreeObserver.isAlive) {
+                hostView.viewTreeObserver.removeOnWindowFocusChangeListener(hostFocusListener)
+            }
+            pasteSession?.revoke()
+        }
+    }
+    Box {
+        IconButton(
+            onClick = ::openMenu,
+            modifier = Modifier.testTag("top_bar_overflow"),
+        ) {
+            Icon(
+                Icons.Filled.MoreVert,
+                contentDescription = stringResource(R.string.action_more),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        // offset 把菜单右缘推到贴近屏幕右侧（抵消锚点内边距造成的缝隙）。
+        MokeDropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = ::closeMenu,
+            offset = androidx.compose.ui.unit.DpOffset(x = 8.dp, y = 0.dp),
+        ) {
+            val activePasteSession = pasteSession
+            val popupView = LocalView.current
+            var popupWindowFocused by remember(activePasteSession, popupView) {
+                mutableStateOf(popupView.hasWindowFocus())
+            }
+            DisposableEffect(activePasteSession, popupView, hostView) {
+                if (popupView.hasWindowFocus()) {
+                    popupWindowFocused = true
+                    activePasteSession?.onPopupFocusChanged(true)
                 }
-                // offset 把菜单右缘推到贴近屏幕右侧（抵消锚点内边距造成的缝隙）。
-                MokeDropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false },
-                    offset = androidx.compose.ui.unit.DpOffset(x = 8.dp, y = 0.dp),
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.terminal_find)) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        onClick = { menuOpen = false; onOpenSearch() },
-                    )
-                    if (!isTelnet) {
-                        // 端口转发的主入口（交互原则 P2）；顶栏图标与 localhost 链接都只是它的快捷方式。
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.menu_port_forward)) },
-                            leadingIcon = { Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                            onClick = { menuOpen = false; onOpenForwards() },
-                        )
+                if (!hostView.hasWindowFocus()) {
+                    activePasteSession?.onHostFocusChanged(false)
+                }
+                val popupFocusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+                    popupWindowFocused = focused
+                    activePasteSession?.onPopupFocusChanged(focused)
+                }
+                popupView.viewTreeObserver.addOnWindowFocusChangeListener(popupFocusListener)
+                onDispose {
+                    if (popupView.viewTreeObserver.isAlive) {
+                        popupView.viewTreeObserver.removeOnWindowFocusChangeListener(popupFocusListener)
                     }
-                    // 会话标题：自定义标题（覆盖动态标题）。
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.session_set_title)) },
-                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        onClick = { menuOpen = false; onSetTitle() },
-                    )
-                    HorizontalDivider()
-                    // 字号步进（点 ± 不关闭菜单，便于连续调整；带 20dp 前置图标与下方菜单项像素级左对齐）。
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .padding(start = 12.dp, end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            Icons.Filled.FormatSize,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Text(
-                            stringResource(R.string.font_size),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = 12.dp).weight(1f),
-                        )
-                        IconButton(onClick = { onFontSize(fontSizeSp - 0.5f) }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Filled.Remove, contentDescription = stringResource(R.string.decrease), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
-                        }
-                        Text(fmtFontSize(fontSizeSp), fontFamily = MokeMono, style = MaterialTheme.typography.bodyMedium, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.width(44.dp))
-                        IconButton(onClick = { onFontSize(fontSizeSp + 0.5f) }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.increase), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(
-                            onClick = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
-                            enabled = fontSizeSp != TerminalController.DEFAULT_FONT_SIZE_SP,
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(Icons.Filled.RestartAlt, contentDescription = stringResource(R.string.reset_font_size), modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.terminal_input)) },
-                        leadingIcon = { Icon(Icons.Filled.KeyboardAlt, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        onClick = { menuOpen = false; onInput() },
-                    )
-                    // 显示 / 隐藏底部快捷键条（双箭头表意“底部工具条上/下”）。
-                    DropdownMenuItem(
-                        text = { Text(if (extraKeysVisible) stringResource(R.string.hide_extra_keys) else stringResource(R.string.show_extra_keys)) },
-                        leadingIcon = {
-                            Icon(
-                                if (extraKeysVisible) Icons.Filled.KeyboardDoubleArrowDown else Icons.Filled.KeyboardDoubleArrowUp,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        },
-                        onClick = { menuOpen = false; onToggleExtraKeys() },
-                    )
-                    HorizontalDivider()
-                    // The shared close layer separates disconnecting from ending the verified remote session.
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.close_connection), color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
-                        onClick = { menuOpen = false; onClose() },
-                    )
+                    activePasteSession?.revoke()
                 }
             }
+            val pasteState = remember(activePasteSession, popupWindowFocused, clipVersion) {
+                activePasteSession?.currentState(
+                    windowFocused = popupWindowFocused,
+                    clipVersion = clipVersion,
+                ) ?: controller.selectionPasteState(mintConsentToken = false)
+            }
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.terminal_find)) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                onClick = { closeMenu(); onOpenSearch() },
+            )
+            val itemAnnouncesUpload = pasteState.announcesUpload
+            androidx.compose.runtime.key(itemAnnouncesUpload) {
+                val pasteLabelRes = if (itemAnnouncesUpload) {
+                    R.string.attach_paste_upload
+                } else {
+                    R.string.paste_text
+                }
+                DropdownMenuItem(
+                    text = { Text(stringResource(pasteLabelRes)) },
+                    leadingIcon = { Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    enabled = canSendPaste && pasteState.canPaste,
+                    modifier = Modifier.testTag("menu_paste"),
+                    onClick = {
+                        val token = if (itemAnnouncesUpload) {
+                            activePasteSession?.activeToken(popupFocused = popupView.hasWindowFocus())
+                        } else {
+                            null
+                        }
+                        closeMenu()
+                        onPaste(itemAnnouncesUpload, token)
+                    },
+                )
+            }
+            if (!isTelnet) {
+                if (onUpload != null) DropdownMenuItem(
+                    text = { Text(stringResource(R.string.attach_menu)) },
+                    leadingIcon = { Icon(Icons.Filled.AttachFile, null, Modifier.size(20.dp)) },
+                    onClick = { closeMenu(); onUpload() },
+                )
+                // 端口转发的主入口（交互原则 P2）；顶栏图标与 localhost 链接都只是它的快捷方式。
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.menu_port_forward)) },
+                    leadingIcon = { Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    onClick = { closeMenu(); onOpenForwards() },
+                )
+            }
+            // 会话标题：自定义标题（覆盖动态标题）。
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.session_set_title)) },
+                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                onClick = { closeMenu(); onSetTitle() },
+            )
+            HorizontalDivider()
+            // 字号步进（点 ± 不关闭菜单，便于连续调整；带 20dp 前置图标与下方菜单项像素级左对齐）。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .padding(start = 12.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.FormatSize,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    stringResource(R.string.font_size),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 12.dp).weight(1f),
+                )
+                IconButton(onClick = { onFontSize(fontSizeSp - 0.5f) }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Remove, contentDescription = stringResource(R.string.decrease), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
+                }
+                Text(fmtFontSize(fontSizeSp), fontFamily = MokeMono, style = MaterialTheme.typography.bodyMedium, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.width(44.dp))
+                IconButton(onClick = { onFontSize(fontSizeSp + 0.5f) }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.increase), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = { onFontSize(TerminalController.DEFAULT_FONT_SIZE_SP) },
+                    enabled = fontSizeSp != TerminalController.DEFAULT_FONT_SIZE_SP,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(Icons.Filled.RestartAlt, contentDescription = stringResource(R.string.reset_font_size), modifier = Modifier.size(18.dp))
+                }
+            }
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.terminal_input)) },
+                leadingIcon = { Icon(Icons.Filled.KeyboardAlt, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                onClick = { closeMenu(); onInput() },
+            )
+            // 显示 / 隐藏底部快捷键条（双箭头表意“底部工具条上/下”）。
+            DropdownMenuItem(
+                text = { Text(if (extraKeysVisible) stringResource(R.string.hide_extra_keys) else stringResource(R.string.show_extra_keys)) },
+                leadingIcon = {
+                    Icon(
+                        if (extraKeysVisible) Icons.Filled.KeyboardDoubleArrowDown else Icons.Filled.KeyboardDoubleArrowUp,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                },
+                onClick = { closeMenu(); onToggleExtraKeys() },
+            )
+            HorizontalDivider()
+            // The shared close layer separates disconnecting from ending the verified remote session.
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.close_connection), color = MaterialTheme.colorScheme.error) },
+                leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) },
+                onClick = { closeMenu(); onClose() },
+            )
         }
     }
 }
 
 private val NO_FORWARDS = kotlinx.coroutines.flow.MutableStateFlow(emptyList<PortForwards.Entry>())
 
-/** 用应用内浏览器页签（Custom Tabs）或系统浏览器打开链接；没有能处理的应用时给提示而不是崩溃。 */
+/** 交给系统默认浏览器打开链接；没有能处理的应用时给提示而不是崩溃。 */
 private fun openUrl(context: Context, url: String) = openWebUrl(context, url)
+
+/** 链接或路径菜单的状态；[bound] 为真时随长按选区存在，否则是单击弹出、会自动收起的。 */
+private class EntityMenuState(
+    val selection: ContentSelection,
+    val bound: Boolean,
+    val session: EntityMenuSession = EntityMenuSession(selection.hit),
+)
 
 private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1224,61 +1610,8 @@ private fun copyText(context: Context, text: String) {
     Toast.makeText(context, context.getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
 }
 
-/** 链接操作条不操作时的自动收起时长。 */
+/** 单击弹出的链接菜单从未被触碰时的自动收起时长。 */
 private const val LINK_BAR_VISIBLE_MS = 8000L
-
-/**
- * 链接操作条：链接（单行截断）+ 打开 + 复制 + 关闭，样式同「跳到底部」浮层。
- * [onOpen] 为 null 表示不提供打开（本机回环地址在手机上打开没有意义）；本机链接改为 [onForwardOpen]「转发并打开」。
- */
-@Composable
-private fun LinkActionBar(
-    url: String,
-    onOpen: (() -> Unit)?,
-    onForwardOpen: (() -> Unit)?,
-    onCopy: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.95f),
-        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-        shape = MokeShapes.floating,
-        modifier = modifier.widthIn(max = MokeDimens.terminalControlsMaxWidth).fillMaxWidth(),
-    ) {
-        // 链接单独占一段、最多三行：挤在按钮旁边只剩一行时，长链接的尾巴被省略号盖住，
-        // 看上去像只识别到了一半。
-        Column(modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 8.dp)) {
-            Row(verticalAlignment = Alignment.Top, modifier = Modifier.padding(end = 10.dp)) {
-                Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(
-                    TerminalLinks.displayOf(url),
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(start = 8.dp),
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                val action = MaterialTheme.colorScheme.inversePrimary
-                if (onOpen != null) {
-                    TextButton(onClick = onOpen) { Text(stringResource(R.string.link_open), color = action) }
-                }
-                if (onForwardOpen != null) {
-                    TextButton(onClick = onForwardOpen) { Text(stringResource(R.string.link_forward_open), color = action) }
-                }
-                TextButton(onClick = onCopy) { Text(stringResource(R.string.copy_text), color = action) }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close), modifier = Modifier.size(18.dp))
-                }
-            }
-        }
-    }
-}
 
 /** 「跳到底部」浮动按钮：仅在滚屏离开底部时淡入。 */
 @Composable
@@ -1304,40 +1637,6 @@ private fun JumpToBottomButton(visible: Boolean, onClick: () -> Unit, modifier: 
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.padding(start = 6.dp),
                 )
-            }
-        }
-    }
-}
-
-/** 图片上传进度：「正在上传图片 1/2 · 取消」。显示的是正在传的那一张。 */
-@Composable
-private fun ImageUploadChip(progress: ImageUploadProgress, onCancel: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(
-        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.92f),
-        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-        shape = MokeShapes.floating,
-        modifier = modifier,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 12.dp, end = 4.dp),
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                strokeWidth = 2.dp,
-                color = LocalContentColor.current,
-            )
-            Text(
-                stringResource(
-                    R.string.image_upload_progress,
-                    (progress.done + 1).coerceAtMost(progress.total),
-                    progress.total,
-                ),
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.padding(start = 8.dp),
-            )
-            TextButton(onClick = onCancel) {
-                Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.inversePrimary)
             }
         }
     }

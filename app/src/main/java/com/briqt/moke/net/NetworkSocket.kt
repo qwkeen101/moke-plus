@@ -1,6 +1,6 @@
 package com.briqt.moke.net
 
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.Inet4Address
@@ -9,7 +9,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
-import javax.net.SocketFactory
 
 /**
  * 经某个网络建立的 TCP 连接：连到 netbridge 的回环 SOCKS5，用这次连接专属的一次性凭据握手。
@@ -18,22 +17,13 @@ import javax.net.SocketFactory
  * （tailnet 的 MagicDNS / 代理），本机不查 DNS——否则会泄露名字并绕过选定的网络。
  * 握手失败时向 netbridge 查这张凭据的失败原因，抛 [NetworkException]。
  */
-open class NetworkSocket(private val manager: NetworkManager, private val network: NetworkEntry) : Socket() {
-
-    /** 逻辑上的远端端口（目标端口），而不是回环 SOCKS 的端口。 */
-    @Volatile private var targetPort = 0
-
-    /**
-     * 报告目标端口：sshj 用 `socket.port` 作为主机密钥校验与 known-hosts 的端口
-     * （`SocketClient.getRemotePort`），回环 SOCKS 的随机端口会让指纹记在错误的键下。
-     */
-    override fun getPort(): Int = targetPort
+open class NetworkSocket(private val manager: NetworkManager, private val network: NetworkSummary, private val beforeDial: () -> Unit) : Socket() {
 
     override fun connect(endpoint: SocketAddress, timeout: Int) {
         val target = endpoint as? InetSocketAddress ?: throw IOException("unsupported address")
-        targetPort = target.port
         // 名字保持未解析；字面 IP 也按原样交给网络（由网络判定是否可达/在 tailnet 内）。
         val host = if (target.isUnresolved) target.hostString else target.address.hostAddress
+        beforeDial()
         val ticket = manager.openDial(network)
         try {
             super.connect(InetSocketAddress(InetAddress.getByName(ticket.host), ticket.port), timeout)
@@ -110,12 +100,4 @@ open class NetworkSocket(private val manager: NetworkManager, private val networ
             return head + byteArrayOf((port shr 8).toByte(), port.toByte())
         }
     }
-}
-
-class NetworkSocketFactory(private val manager: NetworkManager, private val network: NetworkEntry) : SocketFactory() {
-    override fun createSocket(): Socket = NetworkSocket(manager, network)
-    override fun createSocket(host: String, port: Int): Socket = createSocket().apply { connect(InetSocketAddress.createUnresolved(host, port)) }
-    override fun createSocket(host: String, port: Int, localHost: InetAddress?, localPort: Int): Socket = createSocket(host, port)
-    override fun createSocket(host: InetAddress, port: Int): Socket = createSocket().apply { connect(InetSocketAddress(host, port)) }
-    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress?, localPort: Int): Socket = createSocket(address, port)
 }

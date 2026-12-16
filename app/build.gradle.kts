@@ -20,8 +20,8 @@ android {
         applicationId = "com.briqt.moke.plus"
         minSdk = 30
         targetSdk = 36
-        versionCode = 89
-        versionName = "0.2.13"
+        versionCode = 90
+        versionName = "0.2.14"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         // mosh native 仅打包 arm64-v8a（scripts/build-mosh-native.sh）。
@@ -84,6 +84,9 @@ android {
     }
 
     sourceSets {
+        getByName("test").resources.directories.add("../core/crates/moke-domain/tests/fixtures")
+        getByName("test").resources.directories.add("../core/crates/moke-text/tests/fixtures")
+        getByName("test").resources.directories.add("../core/crates/moke-ssh/tests/fixtures")
         getByName("main") {
             jniLibs.directories.add("libs/rust-core/jniLibs")
             kotlin.directories.add("libs/rust-core/kotlin")
@@ -106,6 +109,8 @@ android {
                 "--add-opens=java.base/java.security=ALL-UNNAMED",
                 "--add-opens=java.base/java.text=ALL-UNNAMED",
                 "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",
+                // Android SystemCleaner delegates to CleanerFactory on the host JVM.
+                "--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED",
                 "--add-opens=java.desktop/java.awt.font=ALL-UNNAMED",
             )
             it.systemProperty("jna.library.path", hostLibDir.absolutePath)
@@ -136,8 +141,7 @@ android {
                 "META-INF/NOTICE.txt",
                 "META-INF/NOTICE.md",
                 "META-INF/INDEX.LIST",
-                "META-INF/*.kotlin_module",
-                "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+                "META-INF/*.kotlin_module"
             )
         }
     }
@@ -162,11 +166,6 @@ dependencies {
 
     implementation(files(netbridgeAar))
     implementation(variantOf(libs.jna) { artifactType("aar") })
-
-    // SSH 传输（引导 + 交互）
-    implementation(libs.sshj)
-    implementation(libs.bouncycastle.prov)
-    implementation(libs.bouncycastle.pkix)
     implementation(libs.okhttp)
 
     debugImplementation(libs.androidx.ui.tooling)
@@ -175,6 +174,10 @@ dependencies {
     testImplementation(libs.org.json)
     testImplementation(libs.jna)
     testImplementation(libs.robolectric)
+    constraints {
+        // Keep the test runner's transitive provider on the verified version.
+        testImplementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    }
     testImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

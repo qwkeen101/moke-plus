@@ -300,8 +300,10 @@ val KEY_SECTIONS: List<KeySection> = listOf(
 private const val PANEL_ROW_SLOTS = 7
 
 /** 面板内容：底部被换掉的默认键放最前面，其后三组自动剔除已在底部常驻的主键与修饰键。 */
-internal fun panelSections(storedLayout: String?): List<KeySection> {
-    val config = ExtraKeyLayout.parseConfig(storedLayout)
+internal fun panelSections(storedLayout: String?): List<KeySection> =
+    panelSections(ExtraKeyLayout.parseConfig(storedLayout))
+
+internal fun panelSections(config: ExtraKeyConfig): List<KeySection> {
     val displaced = ExtraKeyLayout.displacedDefaults(config)
     val activeBuiltins = config.rows.flatten()
         .mapNotNull { (it.primary as? ExtraKeySpec.Builtin)?.id }
@@ -1023,11 +1025,18 @@ internal fun KeyCap(
     }
 }
 
+/** 把上传得到的路径接到草稿末尾：草稿非空且不以空白结尾时先补一个空格。 */
+internal fun appendToDraft(draft: String, text: String): String = when {
+    text.isEmpty() -> draft
+    draft.isEmpty() || draft.last().isWhitespace() -> draft + text
+    else -> "$draft $text"
+}
+
 /**
  * 文本段输入（底部**内联**输入条）：在附加键行的位置就地展开，编辑整段文本后一次性发送——适合长命令 / 多行粘贴。
  *
- * [onPickImage] 非空时，发送按钮那一排左侧多一个图片按钮：选好的图片传到服务器，路径追加进草稿；
- * [imageUploading] 为 true 时按钮转圈并禁用。
+ * [onPickImage] 非空时，发送按钮那一排左侧多一个图片按钮：选好的图片经附件上传传到服务器（/tmp/moke-<用户名>），
+ * 路径追加进草稿；[imageUploading] 为 true 时按钮转圈并禁用。
  */
 @Composable
 fun TextBlockComposer(

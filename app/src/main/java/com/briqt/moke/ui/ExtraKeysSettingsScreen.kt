@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
@@ -59,6 +60,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -124,8 +126,7 @@ private fun ExtraKeySpec.localizedDefaultLabel(compactSymbols: Boolean): String 
 
 @Composable
 private fun ExtraKeySpec.localizedEffectiveLabel(compactSymbols: Boolean): String {
-    val clean = ExtraKeyLayout.sanitizeCustomLabel(customLabel)
-    return if (clean.isNotEmpty()) clean else localizedDefaultLabel(compactSymbols)
+    return customLabel.ifEmpty { localizedDefaultLabel(compactSymbols) }
 }
 
 private fun ExtraKeySpec.defaultActionIconOrNull(): ImageVector? = when {
@@ -138,7 +139,7 @@ private fun ExtraKeySpec.defaultActionIconOrNull(): ImageVector? = when {
 
 private fun ExtraKeySpec.effectiveIcon(): ImageVector? {
     customIcon?.let { return it.imageVector() }
-    if (ExtraKeyLayout.sanitizeCustomLabel(customLabel).isNotEmpty()) return null
+    if (customLabel.isNotEmpty()) return null
     return defaultActionIconOrNull()
 }
 
@@ -237,37 +238,29 @@ fun ExtraKeysSettingsScreen(
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             if (pinPreview) {
-                ExtraKeysLivePreview(config = config)
+                ExtraKeysBarEditor(
+                    config = config,
+                    onTapSlot = { slot -> editingSlot = slot },
+                    onSwapSlots = { from, to -> applyConfig(currentConfig.swapSlots(from, to)) },
+                )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
             CompositionLocalProvider(LocalTextStyle provides MaterialTheme.typography.bodyMedium) {
-                CenteredScrollColumn(
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(0.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                     if (!pinPreview) {
-                        Surface(
-                            shape = MokeShapes.card,
-                            color = MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            ExtraKeysLivePreview(config = config)
-                        }
+                        // Too short to pin: same full width as the terminal bar, scrolling away with the settings.
+                        ExtraKeysBarEditor(
+                            config = config,
+                            onTapSlot = { slot -> editingSlot = slot },
+                            onSwapSlots = { from, to -> applyConfig(currentConfig.swapSlots(from, to)) },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
-
-                    ExtraKeysSectionHeader(stringResource(R.string.extra_keys_section_slots))
-                    EditableSlotGrid(
-                        config = config,
-                        onTapSlot = { slot -> editingSlot = slot },
-                        onSwapSlots = { from, to -> applyConfig(currentConfig.swapSlots(from, to)) },
-                    )
-                    Text(
-                        stringResource(R.string.extra_keys_slots_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                    )
+                    Column(
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                            .widthIn(max = MokeDimens.contentMaxWidth).fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
 
                     ExtraKeysSectionHeader(stringResource(R.string.extra_keys_section_layout))
                     val columnOptions = listOf(
@@ -305,6 +298,7 @@ fun ExtraKeysSettingsScreen(
                         )
                     }
                 }
+                }
             }
         }
     }
@@ -334,8 +328,14 @@ private fun ExtraKeysSectionHeader(text: String) {
 }
 
 @Composable
-private fun ExtraKeysLivePreview(config: ExtraKeyConfig) {
+private fun ExtraKeysBarEditor(
+    config: ExtraKeyConfig,
+    onTapSlot: (Pair<Int, Int>) -> Unit,
+    onSwapSlots: (Pair<Int, Int>, Pair<Int, Int>) -> Unit,
+) {
     val resources = LocalResources.current
+    // One bar at its real size: edit it in place, or switch to try the keys.
+    var trying by rememberSaveable { mutableStateOf(false) }
     val previewRows = remember(config) { ExtraKeyLayout.rows(config) }
     var previewMods by remember { mutableStateOf(Modifiers()) }
     var previewPanelOpen by remember { mutableStateOf(false) }
@@ -421,8 +421,12 @@ private fun ExtraKeysLivePreview(config: ExtraKeyConfig) {
         )
     }
 
-    // 锁定最大预览键区高度（2×40dp + 间距 = 92dp），切换 28/34/40dp 档位时下方设置列表零位移。
-    val maxPreviewKeysHeight = (ExtraKeyHeight.COMFORTABLE.dp * 2 + 12).dp
+    // 锁定最大预览键区高度（2×40dp + 上下边距与行距 3×4dp），切换 28/34/40dp 档位时下方设置列表零位移。
+    // 按各段实际像素求和再换回 dp：整体取整会比栏内逐段取整少 1px，把第二排压矮。
+    val density = LocalDensity.current
+    val maxPreviewKeysHeight = with(density) {
+        (ExtraKeyHeight.COMFORTABLE.dp.dp.roundToPx() * 2 + 4.dp.roundToPx() * 3).toDp()
+    }
 
     Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -433,20 +437,23 @@ private fun ExtraKeysLivePreview(config: ExtraKeyConfig) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(28.dp)
+                        .height(36.dp)
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        stringResource(R.string.extra_keys_preview_title),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
+                    BarModeSwitch(trying = trying, onTrying = { trying = it })
                     Spacer(Modifier.width(12.dp))
                     val activeFeedback = feedback
-                    if (activeFeedback == null) {
+                    if (!trying) {
+                        Text(
+                            stringResource(R.string.extra_keys_slots_hint),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (activeFeedback == null) {
                         Text(
                             stringResource(R.string.extra_keys_preview_idle),
                             style = MaterialTheme.typography.labelMedium,
@@ -474,7 +481,15 @@ private fun ExtraKeysLivePreview(config: ExtraKeyConfig) {
                     .height(maxPreviewKeysHeight),
                 contentAlignment = Alignment.Center,
             ) {
-                ExtraKeys(
+                if (!trying) {
+                    // Same frame as the live bar (width cap, cutout inset, padding, gaps) so edit and try line up.
+                    CenteredItem(
+                        maxWidth = MokeDimens.terminalControlsMaxWidth,
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+                    ) {
+                        EditableSlotGrid(config = config, onTapSlot = onTapSlot, onSwapSlots = onSwapSlots)
+                    }
+                } else ExtraKeys(
                     rows = previewRows,
                     mods = previewMods,
                     panelOpen = previewPanelOpen,
@@ -561,24 +576,20 @@ private fun EditableSlotGrid(
         return best
     }
 
-    Surface(
-        shape = MokeShapes.card,
-        color = MaterialTheme.colorScheme.surface,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    run {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(10.dp)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
                 .onGloballyPositioned { coords -> layoutHolder.gridCoords = coords },
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             for (row in 0..1) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .zIndex(if (draggingSlot?.first == row) 2f else 0f),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     for (col in 0 until config.columns) {
                         val pos = row to col
@@ -677,7 +688,7 @@ private fun EditableSlotGrid(
                                 highlighted = isDropTarget || isDragging,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(46.dp)
+                                    .height(config.height.dp.dp)
                                     .graphicsLayer {
                                         if (isDragging) {
                                             translationX = dragOffset.x
@@ -872,16 +883,6 @@ private fun SlotEditorSheet(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
-                            val primarySummary = slot.primary.localizedEffectiveLabel(compactSymbols)
-                            val secondarySummary = slot.secondary?.localizedEffectiveLabel(compactSymbols)
-                                ?: stringResource(R.string.extra_keys_secondary_none)
-                            Text(
-                                "${stringResource(R.string.extra_keys_tab_primary)}: $primarySummary · ${stringResource(R.string.extra_keys_tab_secondary)}: $secondarySummary",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                         TextButton(onClick = onDismiss) {
                             Text(stringResource(R.string.extra_keys_done))
@@ -898,14 +899,17 @@ private fun SlotEditorSheet(
                             .padding(bottom = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ModePill(
-                            text = stringResource(R.string.extra_keys_tab_primary),
+                        SlotActionSelector(
+                            label = stringResource(R.string.extra_keys_tab_primary),
+                            value = slot.primary.localizedEffectiveLabel(compactSymbols),
                             selected = activeTab == SlotActionTab.PRIMARY,
                             onClick = { activeTab = SlotActionTab.PRIMARY },
                             modifier = Modifier.weight(1f),
                         )
-                        ModePill(
-                            text = stringResource(R.string.extra_keys_tab_secondary),
+                        SlotActionSelector(
+                            label = stringResource(R.string.extra_keys_tab_secondary),
+                            value = slot.secondary?.localizedEffectiveLabel(compactSymbols)
+                                ?: stringResource(R.string.extra_keys_secondary_none),
                             selected = activeTab == SlotActionTab.SECONDARY,
                             onClick = { activeTab = SlotActionTab.SECONDARY },
                             modifier = Modifier.weight(1f),
@@ -929,14 +933,17 @@ private fun SlotEditorSheet(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            ModePill(
-                                text = stringResource(R.string.extra_keys_tab_primary),
+                            SlotActionSelector(
+                                label = stringResource(R.string.extra_keys_tab_primary),
+                                value = slot.primary.localizedEffectiveLabel(compactSymbols),
                                 selected = activeTab == SlotActionTab.PRIMARY,
                                 onClick = { activeTab = SlotActionTab.PRIMARY },
                                 modifier = Modifier.weight(1f),
                             )
-                            ModePill(
-                                text = stringResource(R.string.extra_keys_tab_secondary),
+                            SlotActionSelector(
+                                label = stringResource(R.string.extra_keys_tab_secondary),
+                                value = slot.secondary?.localizedEffectiveLabel(compactSymbols)
+                                    ?: stringResource(R.string.extra_keys_secondary_none),
                                 selected = activeTab == SlotActionTab.SECONDARY,
                                 onClick = { activeTab = SlotActionTab.SECONDARY },
                                 modifier = Modifier.weight(1f),
@@ -983,13 +990,7 @@ private fun SlotEditorSheet(
 
                     key(activeTab) {
                         when (activeSpec) {
-                            null -> {
-                                Text(
-                                    stringResource(R.string.extra_keys_secondary_none_hint),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            null -> Unit
                             is ExtraKeySpec.Builtin -> {
                                 BuiltinKeyGridPicker(
                                     selectedId = activeSpec.id,
@@ -1036,12 +1037,6 @@ private fun BuiltinKeyGridPicker(
     onSelect: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            stringResource(R.string.extra_keys_pick),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
         // 面板与输入辅助动作（更多按键 / 文本）：点按与上滑均可选
         Text(
             stringResource(R.string.extra_keys_section_tools),
@@ -1476,8 +1471,9 @@ private fun DisplayOverrideSection(
 }
 
 @Composable
-private fun ModePill(
-    text: String,
+private fun SlotActionSelector(
+    label: String,
+    value: String,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1485,19 +1481,63 @@ private fun ModePill(
     Surface(
         selected = selected,
         onClick = onClick,
-        modifier = modifier.heightIn(min = 38.dp),
+        modifier = modifier.heightIn(min = 44.dp),
         shape = MokeShapes.control,
-        color = if (selected) MaterialTheme.colorScheme.inverseSurface else MaterialTheme.colorScheme.surfaceContainerHighest,
-        contentColor = if (selected) MaterialTheme.colorScheme.inverseOnSurface else MaterialTheme.colorScheme.onSurface,
+        color = selectedKeyColor(selected),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = selectedKeyBorder(selected),
     ) {
-        Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Text(
-                text,
-                style = MaterialTheme.typography.labelLarge,
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Text(
+                value,
+                style = MaterialTheme.typography.labelLarge.copy(fontFamily = MokeMono),
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+/** Selected keys follow the visual language: raised base with an ink outline, never an inverse block. */
+@Composable
+private fun selectedKeyColor(selected: Boolean) =
+    if (selected) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainer
+
+@Composable
+private fun selectedKeyBorder(selected: Boolean) =
+    if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.onSurface) else null
+
+@Composable
+private fun BarModeSwitch(trying: Boolean, onTrying: (Boolean) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        listOf(false to R.string.extra_keys_mode_edit, true to R.string.extra_keys_mode_try).forEach { (mode, res) ->
+            Surface(
+                selected = trying == mode,
+                onClick = { onTrying(mode) },
+                shape = MokeShapes.pill,
+                color = selectedKeyColor(trying == mode),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                border = selectedKeyBorder(trying == mode),
+            ) {
+                Text(
+                    stringResource(res),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (trying == mode) FontWeight.SemiBold else FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -1541,8 +1581,9 @@ private fun ActionPickerChip(
         onClick = onClick,
         modifier = modifier.height(36.dp),
         shape = MokeShapes.keycap,
-        color = if (selected) MaterialTheme.colorScheme.inverseSurface else MaterialTheme.colorScheme.surfaceContainerHighest,
-        contentColor = if (selected) MaterialTheme.colorScheme.inverseOnSurface else MaterialTheme.colorScheme.onSurface,
+        color = selectedKeyColor(selected),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = selectedKeyBorder(selected),
     ) {
         Row(
             modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
@@ -1584,8 +1625,9 @@ private fun PickerKeyChip(
         onClick = onClick,
         modifier = modifier.height(36.dp),
         shape = MokeShapes.keycap,
-        color = if (selected) MaterialTheme.colorScheme.inverseSurface else MaterialTheme.colorScheme.surfaceContainerHighest,
-        contentColor = if (selected) MaterialTheme.colorScheme.inverseOnSurface else MaterialTheme.colorScheme.onSurface,
+        color = selectedKeyColor(selected),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = selectedKeyBorder(selected),
     ) {
         CompositionLocalProvider(LocalDensity provides clampedDensity) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

@@ -69,11 +69,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.briqt.moke.R
+import com.briqt.moke.data.KeySummary
 import com.briqt.moke.data.KeyEntry
+import com.briqt.moke.data.summary
 import com.briqt.moke.data.ListState
 import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
-import com.briqt.moke.data.uniqueKeyName
+import com.briqt.moke.data.uniqueKeyNameFromNames
 import com.briqt.moke.localized
 import com.briqt.moke.terminal.KeyGenAlgorithm
 import com.briqt.moke.terminal.KeyParseError
@@ -104,12 +106,12 @@ internal fun copyPublicKey(context: Context, publicKey: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KeysScreen(
-    keys: List<KeyEntry>,
-    keyState: ListState<KeyEntry>,
+    keys: List<KeySummary>,
+    keyState: ListState<KeySummary>,
     hostsUsing: (String) -> Int,
     onAdd: (KeyCreateMode) -> Unit,
-    onOpen: (KeyEntry) -> Unit,
-    onDelete: suspend (KeyEntry) -> StoreResult<Unit>,
+    onOpen: (KeySummary) -> Unit,
+    onDelete: suspend (KeySummary) -> StoreResult<Unit>,
     onRetry: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -118,7 +120,7 @@ fun KeysScreen(
     val entries = (keyState as? ListState.Ready)?.items ?: keys
     var addMenu by remember { mutableStateOf(false) }
     var menuFor by remember { mutableStateOf<String?>(null) }
-    var pendingDelete by remember { mutableStateOf<KeyEntry?>(null) }
+    var pendingDelete by remember { mutableStateOf<KeySummary?>(null) }
     var deleteFailure by remember { mutableStateOf<StoreFailure?>(null) }
 
     Scaffold(
@@ -172,7 +174,7 @@ fun KeysScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     deleteFailure?.let {
-                        InfoNote(stringResource(R.string.form_action_failed) + "\n" + stringResource(storeFailureMessage(it)), error = true)
+                        InfoNote(stringResource(storeFailureMessage(it)), error = true)
                     }
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -326,11 +328,11 @@ private fun KeysEmpty(padding: PaddingValues, onAdd: (KeyCreateMode) -> Unit) {
 fun KeyEditScreen(
     initial: KeyEntry?,
     createMode: KeyCreateMode,
-    keys: List<KeyEntry>,
-    keyState: ListState<KeyEntry> = ListState.Ready(keys),
+    keys: List<KeySummary>,
+    keyState: ListState<KeySummary> = ListState.Ready(keys),
     hostsUsing: (String) -> Int = { 0 },
     onSave: suspend (KeyEntry, Boolean) -> StoreResult<KeyEntry>,
-    onDelete: suspend (KeyEntry) -> StoreResult<Unit>,
+    onDelete: suspend (KeySummary) -> StoreResult<Unit>,
     onRetryKeys: () -> Unit = {},
     onClose: (savedId: String?) -> Unit,
 ) {
@@ -390,6 +392,7 @@ fun KeyEditScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             fileError = null
+            parseError = null
             val loaded = withContext(Dispatchers.IO) { readBoundedUtf8(context, uri) }
             when (loaded) {
                 is FileReadOutcome.Ok -> {
@@ -420,6 +423,7 @@ fun KeyEditScreen(
     fun submit() {
         if (submitting) return
         submitted = true
+        failure = null
         fileError = null
         if (keyState !is ListState.Ready) {
             scope.launch { targets[3].reveal(false) }
@@ -436,7 +440,6 @@ fun KeyEditScreen(
 
         actionFailure = false
         submitting = true
-        failure = null
         scope.launch {
             try {
                 val draft: KeyEntry = when (activeMode) {
@@ -476,7 +479,7 @@ fun KeyEditScreen(
                     }
                     KeyCreateMode.GENERATE -> {
                         val finalName = if (editing) name.trim() else {
-                            name.trim().ifEmpty { uniqueKeyName(algorithm.defaultName, entries, ignoreId = id) }
+                            name.trim().ifEmpty { uniqueKeyNameFromNames(algorithm.defaultName, entries.filter { it.id != id }.map { it.name.trim() }) }
                         }
                         val generated = withContext(Dispatchers.Default) {
                             SshKeys.generate(algorithm, passphrase, comment = finalName)
@@ -513,7 +516,7 @@ fun KeyEditScreen(
                                 val parsed = inspected.key
                                 val finalName = if (editing) explicitName else {
                                     explicitName.ifEmpty {
-                                        uniqueKeyName(parsed.comment.ifBlank { parsed.algorithmLabel }, entries, ignoreId = id)
+                                        uniqueKeyNameFromNames(parsed.comment.ifBlank { parsed.algorithmLabel }, entries.filter { it.id != id }.map { it.name.trim() })
                                     }
                                 }
                                 KeyEntry(
@@ -557,7 +560,7 @@ fun KeyEditScreen(
         failure = null
         scope.launch {
             try {
-                when (val result = onDelete(entry)) {
+                when (val result = onDelete(entry.summary())) {
                     is StoreResult.Saved -> onClose(null)
                     is StoreResult.Failed -> {
                         failure = result.reason
@@ -601,13 +604,10 @@ fun KeyEditScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column(modifier = Modifier.editorTarget(targets[3])) {
-                failure?.let {
-                    InfoNote(
-                        stringResource(if (actionFailure) R.string.form_action_failed else R.string.store_save_failed) +
-                            "\n" + stringResource(storeFailureMessage(it)),
-                        error = true,
-                    )
-                }
+                failure?.takeUnless {
+                    (it == StoreFailure.UNREADABLE && keyState == ListState.Unreadable) ||
+                        (it == StoreFailure.DUPLICATE_NAME && nameError != null)
+                }?.let { InfoNote(stringResource(storeFailureMessage(it)), error = true) }
                 fileError?.let { InfoNote(it, error = true) }
                 if (activeMode == null && parseError == KeyParseError.INVALID_KEY) {
                     InfoNote(stringResource(R.string.form_private_key_invalid), error = true)
@@ -626,7 +626,10 @@ fun KeyEditScreen(
 
             FormTextField(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = {
+                    name = it
+                    if (failure == StoreFailure.DUPLICATE_NAME) failure = null
+                },
                 label = stringResource(if (editing) R.string.field_name_required else R.string.field_name),
                 error = nameError,
                 submitted = submitted,
@@ -831,7 +834,7 @@ fun KeyEditScreen(
 
     if (confirmDelete && initial != null) {
         KeyDeleteConfirmDialog(
-            entry = initial,
+            entry = initial.summary(),
             dependentHosts = hostsUsing(initial.id),
             onConfirm = {
                 confirmDelete = false
@@ -912,7 +915,7 @@ private fun KeyMetadataSummary(
 
 @Composable
 private fun KeyDeleteConfirmDialog(
-    entry: KeyEntry,
+    entry: KeySummary,
     dependentHosts: Int,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,

@@ -2,16 +2,25 @@ package com.briqt.moke.ui
 
 import android.content.Context
 import com.briqt.moke.R
+import com.briqt.moke.core.uniffi.PreviewMode
+import com.briqt.moke.core.uniffi.PreviewTextKind
+import com.briqt.moke.core.uniffi.SaveReason
+import com.briqt.moke.core.uniffi.SaveResult
+import com.briqt.moke.core.uniffi.SaveStage
+import com.briqt.moke.core.uniffi.newFilePreviewFormat
+import com.briqt.moke.core.uniffi.previewMode
 import com.briqt.moke.localized
 import com.briqt.moke.data.FilesSort
-import com.briqt.moke.data.Host
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.HostSummary
+import com.briqt.moke.data.NetworkSummary
+import com.briqt.moke.data.Route
 import com.briqt.moke.data.TmuxTargetStamp
 import com.briqt.moke.net.NetworkRecovery
 import com.briqt.moke.net.RecoveryKind
 import com.briqt.moke.net.connectFailureText
 import com.briqt.moke.net.networkRecovery
 import com.briqt.moke.terminal.TermSession
+import com.briqt.moke.terminal.TerminalDirectory
 import com.briqt.moke.terminal.TmuxBinding
 import com.briqt.moke.terminal.TmuxConnection
 import com.briqt.moke.terminal.TmuxObserverCapability
@@ -23,18 +32,18 @@ import com.briqt.moke.terminal.TmuxScope
 import com.briqt.moke.terminal.TmuxUiState
 import com.briqt.moke.terminal.sameInstance
 import com.briqt.moke.terminal.sftp.DecodedText
+import com.briqt.moke.terminal.sftp.DirectoryPreviewException
 import com.briqt.moke.terminal.sftp.LineEnding
 import com.briqt.moke.terminal.sftp.RemoteEntry
 import com.briqt.moke.terminal.sftp.RemoteFileContent
 import com.briqt.moke.terminal.sftp.RemotePath
 import com.briqt.moke.terminal.sftp.RenameValidation
-import com.briqt.moke.terminal.sftp.SaveOutcome
 import com.briqt.moke.terminal.sftp.SftpSession
 import com.briqt.moke.terminal.sftp.TextCharset
 import com.briqt.moke.terminal.sftp.UploadDestination
 import com.briqt.moke.terminal.sftp.ViewerFormat
-import com.briqt.moke.terminal.sftp.classifyViewerFormat
 import com.briqt.moke.terminal.sftp.isLiveServerSftpStatus
+import com.briqt.moke.terminal.sftp.isMissingSftpPath
 import com.briqt.moke.terminal.sftp.isValidEntryName
 import com.briqt.moke.terminal.sftp.validateEntryRename
 import java.io.File
@@ -55,27 +64,31 @@ import kotlinx.coroutines.withContext
 
 /** Captured before the document picker opens. No generated toString may expose connection secrets. */
 class UploadTarget internal constructor(
-    val host: Host,
-    val jumpHost: Host?,
-    val network: NetworkEntry?,
+    val hostId: String,
     val directory: String,
     val destination: UploadDestination,
-    internal val ticket: FilesWork.Ticket<SftpSession>,
+    internal val operation: Long,
 )
 
-class UploadInspection internal constructor(val target: UploadTarget, val names: List<String>, val clashes: List<String>)
+class UploadInspection internal constructor(
+    val target: UploadTarget,
+    val names: List<String>,
+    val confirmedTargets: Map<String, com.briqt.moke.terminal.sftp.SftpAttributes>,
+) {
+    val clashes = confirmedTargets.keys.toList()
+}
 data class UploadConflict(val uris: List<android.net.Uri>, val names: List<String>, val inspection: UploadInspection? = null)
 
 /** A failure never replaces an already displayed directory with a fictional empty listing. */
 data class FilesUiState(
-    val host: Host? = null,
+    val host: HostSummary? = null,
     val path: String = "",
     val entries: List<RemoteEntry> = emptyList(),
     val loading: Boolean = false,
     val error: String = "",
     val notice: String = "",
     val terminalPath: String = "",
-    val loginNetwork: NetworkEntry? = null,
+    val loginNetwork: NetworkSummary? = null,
     val recovery: NetworkRecovery? = null,
     /** A lazy browsing connection is attached; this does not imply that SSH has connected yet. */
     val browsingActive: Boolean = false,
@@ -83,11 +96,7 @@ data class FilesUiState(
     val canUpload: Boolean get() = browsingActive && !loading && path.isNotBlank() && error.isBlank()
 }
 
-enum class DocViewMode {
-    PREVIEW,
-    SOURCE,
-    EDIT,
-}
+typealias DocViewMode = PreviewMode
 
 data class FileViewerUiState(
     val active: Boolean = false,
@@ -104,11 +113,13 @@ data class FileViewerUiState(
     val dirty: Boolean = false,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
-    val saving: Boolean = false,
+    val savingId: Long? = null,
     val saveError: String = "",
-    val conflictPendingContent: String? = null,
+    val pendingSave: EditorSave? = null,
+    val editRevision: Long = 0,
+    val reviewRequired: Boolean = false,
     val sharingExternal: Boolean = false,
-    val savedAtLeastOnce: Boolean = false,
+    val cleanCount: Int = 0,
     val documentRevision: Int = 0,
     val savedCount: Int = 0,
     /** The user confirmed loading a file between the soft and hard preview limit; refresh/retry keep it. */
@@ -116,7 +127,9 @@ data class FileViewerUiState(
     /** Streaming progress while loading; negative when unknown. */
     val loadedBytes: Long = -1L,
     val totalBytes: Long = -1L,
-)
+) {
+    val saving: Boolean get() = savingId != null
+}
 
 /** One independent SFTP connection per open page. Transfers own separate connections. */
 class FilesController(context: Context, private val scope: CoroutineScope) {
@@ -129,9 +142,9 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
     private var job: Job? = null
     private var viewerJob: Job? = null
     private data class Configuration(
-        val host: Host,
-        val jump: Host?,
-        val network: NetworkEntry?,
+        val host: HostSummary,
+        val jump: HostSummary?,
+        val network: NetworkSummary?,
         val refusal: String?,
         val recovery: NetworkRecovery?,
         val networkEpoch: Long = 0L,
@@ -140,12 +153,14 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
         val targetStamp: String = TmuxTargetStamp.of(host, jump, network)
     }
     private var configuration: Configuration? = null
+    var terminalPreviewSessionId: String? = null
+        private set
     private var cwdSource: TermSession? = null
     val isPaused: Boolean get() = _state.value.host != null && !work.isAttached()
     val canAutoRefresh: Boolean get() = work.isAttached() && _state.value.canUpload && !_viewerState.value.active
 
     fun open(
-        host: Host, jumpHost: Host?, network: NetworkEntry?, from: TermSession?,
+        host: HostSummary, jumpHost: HostSummary?, network: NetworkSummary?, from: TermSession?,
         refusal: String? = null, refusalRecovery: NetworkRecovery? = null,
         networkEpoch: Long = 0L,
     ) {
@@ -156,9 +171,11 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     /** Caller resolves the route again before retrying; never silently reuse a deleted network. */
     fun retry(
-        host: Host, jumpHost: Host?, network: NetworkEntry?, refusal: String? = null,
+        host: HostSummary, jumpHost: HostSummary?, network: NetworkSummary?, refusal: String? = null,
         refusalRecovery: NetworkRecovery? = null, networkEpoch: Long = 0L,
     ) {
+        // A directory refresh may finish after navigation to a terminal preview.
+        if (terminalPreviewSessionId != null) return
         val preserve = _state.value.host?.id == host.id
         if (!preserve) cwdSource = null
         val retryFrom = if (preserve && _state.value.path.isBlank()) cwdSource else null
@@ -168,39 +185,42 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     /** Reattach after returning from recovery, without replaying listing or any failed operation. */
     fun resume(
-        host: Host, jumpHost: Host?, network: NetworkEntry?, refusal: String? = null,
+        host: HostSummary, jumpHost: HostSummary?, network: NetworkSummary?, refusal: String? = null,
         refusalRecovery: NetworkRecovery? = null, networkEpoch: Long = 0L,
     ) {
         val previous = _state.value
         if (previous.host?.id != host.id) return
         val config = Configuration(host, jumpHost, network, refusal, refusalRecovery, networkEpoch)
-        if (configuration == config && work.isAttached()) return
+        val reconnect = _viewerState.value.recovery?.kind == RecoveryKind.RETRY
+        if (!reconnect && configuration == config && work.isAttached()) return
         disconnect()
-        configuration = config
-        _state.value = previous.copy(
-            host = host, loading = false, error = refusal.orEmpty(),
-            recovery = refusalRecovery.takeIf { refusal != null },
-            loginNetwork = refusalRecovery?.takeIf { refusal != null && it.kind == RecoveryKind.LOGIN_NETWORK }?.network,
-            browsingActive = false,
-        )
-        if (refusal == null) {
-            val ticket = work.attach(SftpSession(host, jumpHost, appContext, network))
-            work.commit(ticket) { _state.update { it.copy(browsingActive = true) } }
-        }
+        bind(config, previous, loading = false)
     }
 
-    private fun connect(config: Configuration, from: TermSession?, preserve: Boolean) {
+    /** Bind the session target and let the viewer perform the first remote read. */
+    fun openTerminalViewer(source: TermSession, route: Route.Ok, path: String) {
+        close()
+        terminalPreviewSessionId = source.id
+        bind(Configuration(route.host, route.jump, route.network, null, null, source.scopeKey.networkEpoch), FilesUiState(), loading = false)
+        openViewerPath(path, path.trimEnd('/').substringAfterLast('/'))
+    }
+
+    private fun bind(config: Configuration, previous: FilesUiState, loading: Boolean): FilesWork.Ticket<SftpSession>? {
         configuration = config
-        val previous = if (preserve) _state.value else FilesUiState()
         _state.value = previous.copy(
-            host = config.host, loading = config.refusal == null, error = config.refusal.orEmpty(), browsingActive = false,
+            host = config.host, loading = loading && config.refusal == null, error = config.refusal.orEmpty(), browsingActive = false,
             recovery = if (config.refusal != null) config.recovery else null,
             loginNetwork = config.recovery?.takeIf { config.refusal != null && it.kind == RecoveryKind.LOGIN_NETWORK }?.network,
         )
-        if (config.refusal != null) return
-        val s = SftpSession(config.host, config.jump, appContext, config.network)
-        val ticket = work.attach(s)
+        if (config.refusal != null) return null
+        val ticket = work.attach(SftpSession(config.host, config.jump, appContext, config.network, config.networkEpoch))
         work.commit(ticket) { _state.update { it.copy(browsingActive = true) } }
+        return ticket
+    }
+
+    private fun connect(config: Configuration, from: TermSession?, preserve: Boolean) {
+        val previous = if (preserve) _state.value else FilesUiState()
+        val ticket = bind(config, previous, loading = true) ?: return
         job = scope.launch {
             val pane = from?.let { refreshTerminalPane(it, config.targetStamp, config.networkEpoch) }
             operation(ticket, { connection ->
@@ -279,23 +299,19 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                         viewerJob?.cancel()
                         viewerJob = null
                         oldViewerContent = _viewerState.value.content
-                        val modeBeforeEdit = if (editableFormat == ViewerFormat.MARKDOWN || editableFormat == ViewerFormat.HTML) {
-                            DocViewMode.PREVIEW
-                        } else {
-                            DocViewMode.SOURCE
-                        }
+                        val content = RemoteFileContent.Text(
+                            snapshot = snapshot,
+                            format = editableFormat,
+                            decoded = DecodedText("", TextCharset.UTF_8, hasBom = false, lineEnding = LineEnding.LF),
+                        )
                         _viewerState.value = FileViewerUiState(
                             active = true,
                             path = snapshot.path,
                             name = snapshot.name,
                             loading = false,
-                            content = RemoteFileContent.Text(
-                                snapshot = snapshot,
-                                format = editableFormat,
-                                decoded = DecodedText("", TextCharset.UTF_8, hasBom = false, lineEnding = LineEnding.LF),
-                            ),
+                            content = content,
                             docMode = DocViewMode.EDIT,
-                            modeBeforeEdit = modeBeforeEdit,
+                            modeBeforeEdit = defaultDocMode(content),
                             documentRevision = 1,
                         )
                     }
@@ -365,11 +381,11 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     fun retryViewer() {
         val cur = _viewerState.value
-        if (!cur.active || cur.path.isBlank()) return
+        if (!cur.active || cur.path.isBlank() || cur.dirty || cur.saving) return
         viewerJob?.cancel()
         cleanupViewerContent(cur.content)
         _viewerState.update {
-            it.copy(loading = true, refreshing = false, error = "", saveError = "", recovery = null, content = null,
+            it.copy(loading = true, refreshing = false, error = "", saveError = "", pendingSave = null, recovery = null, content = null,
                 loadedBytes = -1L, totalBytes = -1L)
         }
         loadViewerCurrentPath()
@@ -428,6 +444,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
     fun refreshViewer() {
         val cur = _viewerState.value
         if (!cur.active || cur.path.isBlank() || cur.loading || cur.refreshing || cur.saving) return
+        _viewerState.update { it.copy(pendingSave = null) }
         if (cur.content is RemoteFileContent.TailText) {
             loadViewerTail()
             return
@@ -485,6 +502,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                             dirty = false,
                             canUndo = false,
                             canRedo = false,
+                            pendingSave = null, reviewRequired = false,
                             documentRevision = prev.documentRevision + 1,
                         )
                     }
@@ -506,8 +524,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                 val rec = t.networkRecovery()
                 work.commit(ticket) {
                     val notice = ticket.page.connection.consumeNotice()
-                    val base = t.connectFailureText(appContext).ifBlank { t.javaClass.simpleName }
-                    val msg = if (notice.isNullOrBlank()) base else "$notice\n$base"
+                    val msg = withConnectionNotice(viewerFailureText(t, targetPath), notice)
                     _viewerState.update {
                         it.copy(
                             refreshing = false,
@@ -528,6 +545,12 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                 cleanupViewerContent(unownedLoaded.getAndSet(null))
             }
         }
+    }
+
+    private fun viewerFailureText(t: Throwable, path: String): String = when {
+        t is DirectoryPreviewException -> appContext.localized(R.string.viewer_is_directory)
+        isMissingSftpPath(t) -> appContext.localized(R.string.viewer_file_missing, path)
+        else -> t.connectFailureText(appContext).ifBlank { t.javaClass.simpleName }
     }
 
     private fun loadViewerCurrentPath() {
@@ -577,6 +600,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                             dirty = false,
                             canUndo = false,
                             canRedo = false,
+                            pendingSave = null, reviewRequired = false,
                             documentRevision = prev.documentRevision + 1,
                         )
                     }
@@ -590,12 +614,12 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                 val rec = t.networkRecovery()
                 work.commit(ticket) {
                     val notice = ticket.page.connection.consumeNotice()
-                    val base = t.connectFailureText(appContext).ifBlank { t.javaClass.simpleName }
+                    val base = viewerFailureText(t, targetPath)
                     _viewerState.update {
                         it.copy(
                             loading = false,
                             refreshing = false,
-                            error = if (notice.isNullOrBlank()) base else "$notice\n$base",
+                            error = withConnectionNotice(base, notice),
                             recovery = rec,
                         )
                     }
@@ -615,7 +639,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     fun loadViewerTail() {
         val cur = _viewerState.value
-        if (!cur.active || cur.path.isBlank() || cur.loading || cur.refreshing) return
+        if (!cur.active || cur.path.isBlank() || cur.loading || cur.refreshing || cur.dirty || cur.saving) return
         viewerJob?.cancel()
         job?.cancel()
         job = null
@@ -649,6 +673,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
                             docMode = DocViewMode.SOURCE,
                             modeBeforeEdit = DocViewMode.SOURCE,
                             dirty = false,
+                            pendingSave = null, reviewRequired = false,
                             documentRevision = prev.documentRevision + 1,
                         )
                     }
@@ -666,7 +691,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
             } catch (t: Throwable) {
                 val rec = t.networkRecovery()
                 work.commit(ticket) {
-                    val base = t.connectFailureText(appContext).ifBlank { t.javaClass.simpleName }
+                    val base = viewerFailureText(t, cur.path)
                     _viewerState.update { it.copy(loading = false, refreshing = false, error = base, recovery = rec) }
                 }
             } finally {
@@ -683,9 +708,11 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     fun setViewerDocMode(mode: DocViewMode) {
         _viewerState.update { prev ->
-            if (mode == DocViewMode.EDIT && (prev.loading || prev.refreshing || prev.saving)) return@update prev
+            if (prev.saving || (mode == DocViewMode.EDIT &&
+                (prev.loading || prev.refreshing || prev.content?.snapshot?.evidence == null))
+            ) return@update prev
             val beforeEdit = if (mode == DocViewMode.EDIT && prev.docMode != DocViewMode.EDIT) prev.docMode else prev.modeBeforeEdit
-            prev.copy(docMode = mode, modeBeforeEdit = beforeEdit, saveError = "")
+            prev.copy(docMode = mode, modeBeforeEdit = beforeEdit, saveError = "", pendingSave = null)
         }
     }
 
@@ -695,7 +722,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     fun updateViewerEditorState(dirty: Boolean, canUndo: Boolean, canRedo: Boolean) {
         _viewerState.update {
-            if (!it.active) it else it.copy(dirty = dirty, canUndo = canUndo, canRedo = canRedo)
+            it.editorChanged(dirty, canUndo, canRedo)
         }
     }
 
@@ -703,91 +730,76 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
         _viewerState.update { it.copy(saveError = "", error = if (it.content != null) "" else it.error) }
     }
 
-    fun dismissViewerConflict() {
-        _viewerState.update { it.copy(conflictPendingContent = null) }
+    fun dismissViewerConflict(requestId: Long) {
+        _viewerState.update { if (it.pendingSave?.id == requestId) it.copy(pendingSave = null) else it }
     }
 
-    fun confirmViewerConflictOverwrite() {
-        val pending = _viewerState.value.conflictPendingContent ?: return
-        saveViewerText(pending, forceOverwrite = true)
+    fun confirmViewerConflictOverwrite(requestId: Long) {
+        val pending = _viewerState.value.confirmation(requestId, work.snapshot()?.operation) ?: return
+        submitSave(pending.body, pending)
     }
 
-    fun saveViewerText(newContent: String, forceOverwrite: Boolean = false) {
+    fun saveViewerText(newContent: String) = submitSave(newContent, null)
+
+    private fun submitSave(body: String, confirmation: EditorSave?) {
         val cur = _viewerState.value
-        val textContent = cur.content as? RemoteFileContent.Text ?: return
-        if (!cur.active || cur.saving || cur.loading || cur.refreshing || !textContent.decoded.canEdit) return
-        viewerJob?.cancel()
-        viewerJob = null
-        job?.cancel()
-        job = null
+        val text = cur.content as? RemoteFileContent.Text ?: return
+        if (!cur.active || cur.saving || cur.loading || cur.refreshing || !cur.dirty ||
+            cur.docMode != DocViewMode.EDIT || !text.decoded.canEdit || cur.pendingSave !== confirmation
+        ) return
+        val evidence = confirmation?.expected ?: text.snapshot.evidence ?: return
         val ticket = work.begin()
         if (ticket == null) {
-            _viewerState.update { it.copy(saveError = appContext.localized(R.string.session_connect_failed)) }
+            _viewerState.update { it.copy(pendingSave = null, saveError = appContext.localized(R.string.session_connect_failed)) }
             return
         }
-        _viewerState.update { it.copy(saving = true, saveError = "", conflictPendingContent = null) }
+        val request = EditorSave(
+            ticket.operation, cur.path, cur.documentRevision, cur.editRevision, body, evidence,
+            reviewOnly = confirmation == null && cur.reviewRequired,
+        )
+        if (!_viewerState.compareAndSet(cur, cur.copy(savingId = request.id, saveError = "", pendingSave = null))) return
+        viewerJob?.cancel()
+        job?.cancel()
+        job = null
         viewerJob = scope.launch {
             val self = kotlin.coroutines.coroutineContext[Job]
             try {
-                val outcome = withContext(Dispatchers.IO) {
-                    work.execute(ticket) { s ->
-                        s.saveTextFile(
-                            snapshot = textContent.snapshot,
-                            content = newContent,
-                            decodedMeta = textContent.decoded,
-                            forceOverwrite = forceOverwrite,
-                        )
-                    }
-                }
-                work.commit(ticket) {
-                    when (outcome) {
-                        is SaveOutcome.Conflict -> {
-                            _viewerState.update {
-                                it.copy(saving = false, conflictPendingContent = newContent)
-                            }
+                val result = try {
+                    withContext(Dispatchers.IO) {
+                        work.execute(ticket) { s ->
+                            s.saveTextFile(request.path, evidence, body, text.decoded, request.reviewOnly)
                         }
-                        is SaveOutcome.Saved -> {
-                            val updatedSnapshot = outcome.snapshot
-                            val updatedText = RemoteFileContent.Text(
-                                snapshot = updatedSnapshot,
-                                format = textContent.format,
-                                decoded = textContent.decoded.copy(text = newContent),
-                            )
-                            _viewerState.update { prev ->
-                                prev.copy(
-                                    saving = false,
-                                    saveError = "",
-                                    conflictPendingContent = null,
-                                    content = updatedText,
-                                    dirty = false,
-                                    docMode = prev.modeBeforeEdit,
-                                    savedAtLeastOnce = true,
-                                    savedCount = prev.savedCount + 1,
-                                )
-                            }
-                            _state.update { dirState ->
-                                dirState.copy(
-                                    entries = dirState.entries.map { e ->
-                                        if (e.path == updatedSnapshot.path) {
-                                            e.copy(size = updatedSnapshot.size, mtime = updatedSnapshot.mtime)
-                                        } else e
-                                    }
-                                )
-                            }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    SaveResult.NotWritten(SaveStage.VERIFY, SaveReason.Failed, false)
+                }
+                val message = appContext.saveMessage(result)
+                var refresh = false
+                work.commit(ticket) {
+                    val before = _viewerState.value
+                    val after = before.finishSave(request, result, message, appContext.localized(R.string.sftp_save_draft_changed))
+                    _viewerState.value = after
+                    refresh = after.savedCount != before.savedCount
+                    if (refresh && result is SaveResult.Committed) {
+                        val snap = checkNotNull(after.content).snapshot
+                        _state.update { directory ->
+                            directory.copy(entries = directory.entries.map {
+                                if (it.path == snap.path) it.copy(size = snap.size, mtime = snap.mtime) else it
+                            })
                         }
                     }
                 }
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                work.commit(ticket) {
-                    val base = t.connectFailureText(appContext).ifBlank { t.javaClass.simpleName }
-                    _viewerState.update { it.copy(saving = false, saveError = base) }
-                }
+                if (refresh && _state.value.path.isNotBlank()) refreshDirectorySilently(_state.value.path)
             } finally {
                 if (viewerJob === self) {
                     viewerJob = null
-                    _viewerState.update { if (it.saving) it.copy(saving = false) else it }
+                    _viewerState.update {
+                        if (it.savingId == request.id) it.copy(
+                            savingId = null, reviewRequired = true, saveError = appContext.localized(R.string.sftp_save_expired),
+                        ) else it
+                    }
                 }
             }
         }
@@ -835,11 +847,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
         viewerJob = null
         val prev = _viewerState.value
         cleanupViewerContent(prev.content)
-        val needDirRefresh = prev.savedAtLeastOnce
         _viewerState.value = FileViewerUiState()
-        if (needDirRefresh && work.isAttached() && _state.value.path.isNotBlank() && _state.value.error.isBlank()) {
-            refreshDirectorySilently(_state.value.path)
-        }
     }
 
     private fun refreshDirectorySilently(dir: String) {
@@ -909,7 +917,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
             val base = if (t is InvalidUploadNames) appContext.localized(R.string.files_upload_name_invalid)
                 else t.connectFailureText(appContext).ifBlank { t.javaClass.simpleName }
             _state.update { it.copy(
-                loading = false, error = if (notice.isNullOrBlank()) base else "$notice\n$base", notice = "",
+                loading = false, error = withConnectionNotice(base, notice), notice = "",
                 recovery = recovery, loginNetwork = recovery?.takeIf { it.kind == RecoveryKind.LOGIN_NETWORK }?.network,
             ) }
         }
@@ -924,14 +932,13 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     /** Capture before launching the document picker; returning null grants no upload permission. */
     fun captureUploadTarget(): UploadTarget? {
-        val ticket = work.snapshot() ?: return null
+        val ticket = work.begin() ?: return null
         var target: UploadTarget? = null
         work.commit(ticket) {
             val state = _state.value
             val config = configuration
             if (state.canUpload && config != null && config.refusal == null && state.host?.id == config.host.id) {
-                target = UploadTarget(config.host, config.jump, config.network, state.path,
-                    config.destination, ticket)
+                target = UploadTarget(config.host.id, state.path, config.destination, ticket.operation)
             }
         }
         return target
@@ -939,11 +946,12 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
 
     fun isUploadTargetCurrent(target: UploadTarget): Boolean {
         var current = false
-        work.commit(target.ticket) {
+        val ticket = work.snapshot()?.takeIf { it.operation == target.operation } ?: return false
+        work.commit(ticket) {
             val state = _state.value
             val config = configuration
             current = state.canUpload && config != null && config.refusal == null &&
-                state.host?.id == target.host.id && state.path == target.directory &&
+                state.host?.id == target.hostId && state.path == target.directory &&
                 UploadDestination.from(config.host, config.jump, config.network) == target.destination
         }
         return current
@@ -952,14 +960,15 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
     /** No catch-to-empty fallback: missing files and failed/obsolete inspections are distinct. */
     suspend fun inspectUpload(target: UploadTarget, names: List<String>): UploadInspection? {
         if (!isUploadTargetCurrent(target)) return null
+        val ticket = work.snapshot()?.takeIf { it.operation == target.operation } ?: return null
         val captured = names.toList()
         return try {
-            val clashes = withContext(Dispatchers.IO) {
-                work.inspectNames(target.ticket, captured) { s, name -> s.stat(RemotePath.join(target.directory, name)) != null }
+            val observed = withContext(Dispatchers.IO) {
+                work.inspectEntries(ticket, captured) { s, name -> s.inspectUpload(RemotePath.join(target.directory, name)) }
             } ?: return null
-            if (!isUploadTargetCurrent(target)) null else UploadInspection(target, captured, clashes)
+            if (!isUploadTargetCurrent(target)) null else UploadInspection(target, captured, observed)
         } catch (t: CancellationException) { throw t }
-        catch (t: Throwable) { fail(target.ticket, t); null }
+        catch (t: Throwable) { fail(ticket, t); null }
     }
 
     private fun detach(): FilesWork.Page<SftpSession>? {
@@ -967,6 +976,9 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
         job = null
         viewerJob?.cancel()
         viewerJob = null
+        _viewerState.update {
+            it.copy(pendingSave = null, savingId = null, reviewRequired = it.reviewRequired || it.saving)
+        }
         return work.detachPage()?.also { it.connection.cancelAuthentication() }
     }
     private fun disconnect() {
@@ -985,6 +997,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
         _viewerState.value = FileViewerUiState()
         disconnect()
         configuration = null
+        terminalPreviewSessionId = null
         cwdSource = null
         _state.value = FilesUiState()
         scope.launch(Dispatchers.IO) { cleanupSharedViewerCaches(appContext.cacheDir) }
@@ -1042,7 +1055,7 @@ class FilesController(context: Context, private val scope: CoroutineScope) {
             }
         }
 
-        // Tier 2: Witnessed observer.sh non-tmux shell CWD over the already-open SFTP SSHClient.
+        // Query the observed shell directory over the existing SFTP connection.
         val tmuxNow = from.tmuxState.value
         if (tmuxNow.currentBinding == null && tmuxNow.presence !is TmuxPresence.Ended) {
             val tc = from.transport as? TmuxConnection
@@ -1148,36 +1161,42 @@ internal fun selectHostCwdSession(
     lastActivityAt = { it.lastActivityAt },
 )
 
-internal fun editableFormatForNewFile(fileName: String): ViewerFormat? =
-    when (val format = classifyViewerFormat(fileName)) {
-        ViewerFormat.CODE_OR_TEXT, ViewerFormat.MARKDOWN, ViewerFormat.HTML -> format
-        ViewerFormat.SVG -> ViewerFormat.CODE_OR_TEXT
-        ViewerFormat.BITMAP_IMAGE, ViewerFormat.PDF -> null
-    }
+internal fun editableFormatForNewFile(fileName: String): ViewerFormat? = newFilePreviewFormat(fileName)
+
+private fun RemoteFileContent?.textKind(): PreviewTextKind? = when (this) {
+    is RemoteFileContent.Text -> PreviewTextKind(format, large = false)
+    is RemoteFileContent.LargeText -> PreviewTextKind(format, large = true)
+    else -> null
+}
 
 internal fun resolveRefreshedDocMode(
     previousContent: RemoteFileContent?,
     previousMode: DocViewMode,
     loaded: RemoteFileContent,
-): DocViewMode {
-    if (previousMode != DocViewMode.EDIT && sameDocumentKind(previousContent, loaded)) {
-        return previousMode
+): DocViewMode = previewMode(loaded.textKind(), previousContent.textKind(), previousMode)
+
+internal fun defaultDocMode(content: RemoteFileContent): DocViewMode =
+    previewMode(content.textKind(), null, DocViewMode.SOURCE)
+
+/**
+ * The working directory for relative paths in [from]'s output, by the same tiers and eligibility as the Files
+ * page's starting directory, using only evidence already on the device: the verified tmux pane path (vouching
+ * for the screen only while the pane is alone in its window and shows its shell), else the shell's own
+ * directory reports (OSC 7). When the Files page would instead probe the shell over a new
+ * connection, the answer is null rather than a weaker hint. Never a home or recent directory.
+ */
+internal fun localDirectoryEvidence(from: TermSession, targetStamp: String): TerminalDirectory? {
+    val tmux = from.tmuxState.value
+    if (!from.alive.value || !from.dataReady.value || tmux.targetChanged || from.scopeKey.targetStamp != targetStamp) return null
+    fun usable(path: String?) = path?.takeIf { it.startsWith('/') && !it.startsWith("//") }
+    if (tmux.currentBinding != null) {
+        return TerminalPathProbe.capturePane(from.scopeKey, targetStamp, tmux)?.let { TerminalDirectory.pane(it) }
     }
-    return defaultDocMode(loaded)
-}
-
-private fun sameDocumentKind(previous: RemoteFileContent?, loaded: RemoteFileContent): Boolean = when {
-    previous is RemoteFileContent.Text && loaded is RemoteFileContent.Text -> previous.format == loaded.format
-    previous is RemoteFileContent.LargeText && loaded is RemoteFileContent.LargeText -> previous.format == loaded.format
-    else -> false
-}
-
-/** Rendered previews open first for documents that have one; everything else opens as source. */
-internal fun defaultDocMode(content: RemoteFileContent): DocViewMode = when {
-    content is RemoteFileContent.Text &&
-        (content.format == ViewerFormat.MARKDOWN || content.format == ViewerFormat.HTML) -> DocViewMode.PREVIEW
-    content is RemoteFileContent.LargeText && content.format == ViewerFormat.HTML -> DocViewMode.PREVIEW
-    else -> DocViewMode.SOURCE
+    val tc = from.transport as? TmuxConnection
+    val probesShell = tc != null && tmux.presence !is TmuxPresence.Ended && !tc.tmuxNonce.isNullOrBlank() &&
+        tc.tmuxObserverCapability != TmuxObserverCapability.Unsupported
+    if (probesShell) return null
+    return usable(from.oscFileHint.value)?.let { TerminalDirectory.reports(it) }
 }
 
 /** A directory hint may cross connections only within the exact source route and witnessed object. */
@@ -1206,3 +1225,6 @@ internal object TerminalPathProbe {
         captured.generation <= current.generation && stillCurrent(captured.binding, current.binding) &&
         captured.pane.id == current.pane.id && captured.pane.path == current.pane.path
 }
+
+internal fun withConnectionNotice(message: String, notice: String?): String =
+    if (notice.isNullOrBlank() || notice == message) message else "$notice\n$message"

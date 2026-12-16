@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.briqt.moke.R
 import com.briqt.moke.net.NetworkRecovery
+import com.briqt.moke.net.RecoveryKind
 import com.briqt.moke.terminal.FontCatalog
 import com.briqt.moke.terminal.TerminalThemes
 import com.briqt.moke.terminal.sftp.LineEnding
@@ -102,6 +103,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun FileViewerScreen(
     state: FileViewerUiState,
+    hostId: String,
     primaryFontId: String = FontCatalog.DEFAULT_ID,
     fallbackFontId: String = "",
     schemeId: String = TerminalThemes.DEFAULT_ID,
@@ -116,8 +118,8 @@ fun FileViewerScreen(
     onToggleWrap: () -> Unit,
     onEditorState: (dirty: Boolean, canUndo: Boolean, canRedo: Boolean) -> Unit,
     onSave: (String) -> Unit,
-    onConfirmConflictOverwrite: () -> Unit,
-    onDismissConflict: () -> Unit,
+    onConfirmConflictOverwrite: (Long) -> Unit,
+    onDismissConflict: (Long) -> Unit,
     onClearSaveError: () -> Unit,
     onDownload: (RemoteFileSnapshot) -> Unit,
     onDownloadExternal: suspend (remotePath: String, fileName: String) -> File?,
@@ -305,10 +307,14 @@ fun FileViewerScreen(
                                 keyboard?.hide()
                                 trustedHandle.requestSave()
                             },
-                            enabled = !state.saving && state.dirty,
+                            enabled = !state.saving && state.dirty && content.snapshot.evidence != null,
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                         ) {
-                            Text(stringResource(if (state.saving) R.string.action_saving else R.string.action_save))
+                            Text(stringResource(when {
+                                state.saving -> R.string.action_saving
+                                state.reviewRequired -> R.string.sftp_save_check
+                                else -> R.string.action_save
+                            }))
                         }
                     } else {
                         if (hasPreviewToggle && !rendererGone) {
@@ -340,7 +346,7 @@ fun FileViewerScreen(
                         if (content is RemoteFileContent.Text && content.decoded.canEdit) {
                             IconButton(
                                 onClick = { requestModeSwitch(DocViewMode.EDIT) },
-                                enabled = !state.loading && !state.refreshing,
+                                enabled = !state.loading && !state.refreshing && content.snapshot.evidence != null,
                             ) {
                                 Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.viewer_mode_edit))
                             }
@@ -492,6 +498,7 @@ fun FileViewerScreen(
                     )
                     state.error.isNotBlank() && content == null -> ViewerErrorState(
                         error = state.error,
+                        hostId = hostId,
                         recovery = state.recovery,
                         onRetry = onRetry,
                         onRecover = onRecover,
@@ -533,7 +540,7 @@ fun FileViewerScreen(
                             )
                         } else {
                             val jsMode = when {
-                                state.docMode == DocViewMode.EDIT -> "edit"
+                                state.docMode == DocViewMode.EDIT && !state.saving -> "edit"
                                 content.format == ViewerFormat.MARKDOWN && state.docMode == DocViewMode.PREVIEW -> "markdown"
                                 else -> "code"
                             }
@@ -541,7 +548,7 @@ fun FileViewerScreen(
                                 handle = trustedHandle,
                                 documentText = content.decoded.text,
                                 documentRevision = state.documentRevision,
-                                savedCount = state.savedCount,
+                                savedCount = state.cleanCount,
                                 fileName = content.snapshot.name,
                                 jsMode = jsMode,
                                 editableAllowed = content.decoded.canEdit,
@@ -733,15 +740,28 @@ fun FileViewerScreen(
         )
     }
 
-    if (state.conflictPendingContent != null) {
+    state.pendingSave?.let { pending ->
+        val attrs = pending.expected.attributes
+        val missing = attrs == null
+        val question = stringResource(when {
+            missing -> R.string.sftp_save_missing_prompt
+            pending.expected.rawLink != null -> R.string.sftp_save_link
+            pending.reviewOnly -> R.string.sftp_save_review
+            else -> R.string.viewer_conflict_message
+        })
+        val details = if (attrs?.size != null && attrs.mtime != null) {
+            val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", LocalLocale.current.platformLocale)
+                .format(Date(attrs.mtime * 1000))
+            "${RemotePath.formatSize(attrs.size)} · $time"
+        } else null
         ConfirmDialog(
-            title = stringResource(R.string.viewer_conflict_title),
-            message = stringResource(R.string.viewer_conflict_message),
-            confirmLabel = stringResource(R.string.files_overwrite_confirm),
+            title = stringResource(if (pending.reviewOnly) R.string.sftp_save_check else R.string.viewer_conflict_title),
+            message = listOfNotNull(details, question, state.saveError.takeIf { it.isNotBlank() }).joinToString("\n"),
+            confirmLabel = stringResource(if (missing) R.string.sftp_save_recreate else R.string.files_overwrite_confirm),
             dismissLabel = stringResource(R.string.action_cancel),
             destructive = true,
-            onConfirm = onConfirmConflictOverwrite,
-            onDismiss = onDismissConflict,
+            onConfirm = { onConfirmConflictOverwrite(pending.id) },
+            onDismiss = { onDismissConflict(pending.id) },
         )
     }
 }
@@ -869,8 +889,9 @@ private fun ViewerSearchBar(
 }
 
 @Composable
-private fun ViewerErrorState(
+internal fun ViewerErrorState(
     error: String,
+    hostId: String,
     recovery: NetworkRecovery?,
     onRetry: () -> Unit,
     onRecover: (NetworkRecovery) -> Unit,
@@ -894,9 +915,9 @@ private fun ViewerErrorState(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    if (recovery != null) {
+                    if (recovery != null && recovery.kind != RecoveryKind.RETRY) {
                         TextButton(onClick = { onRecover(recovery) }) {
-                            Text(stringResource(recoveryActionLabel(recovery)))
+                            Text(stringResource(recoveryActionLabel(recovery, hostId)))
                         }
                     }
                     FilledTonalButton(onClick = onRetry) {
@@ -970,7 +991,7 @@ private fun FileMetadataInfoCard(
     secondary: InfoAction? = null,
     others: List<InfoAction> = emptyList(),
 ) {
-    val timeText = if (snapshot.mtime > 0) {
+    val timeText = if (snapshot.mtime >= 0) {
         SimpleDateFormat("yyyy-MM-dd HH:mm", LocalLocale.current.platformLocale)
             .format(Date(snapshot.mtime * 1000))
     } else ""

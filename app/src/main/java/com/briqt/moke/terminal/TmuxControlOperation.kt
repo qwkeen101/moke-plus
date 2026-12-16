@@ -1,55 +1,46 @@
 package com.briqt.moke.terminal
 
-import com.briqt.moke.data.Host
-import com.briqt.moke.data.NetworkEntry
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
-import java.util.concurrent.TimeUnit
-import net.schmizz.sshj.SSHClient
+import com.briqt.moke.core.uniffi.TmuxProbeCapability
+import com.briqt.moke.core.uniffi.tmuxProbeCapability
+import com.briqt.moke.data.ConnectionBinding
+import com.briqt.moke.data.NetworkSummary
 
 /** A mutation owns its SSH connection; closing the data channel cannot discard its reply. */
 internal fun execTmuxOwned(
     connector: SshConnector,
-    host: Host,
-    jumpHost: Host?,
-    network: NetworkEntry?,
+    binding: ConnectionBinding,
     command: String,
     dialHost: String? = null,
-    /** 见 SshConnector.connect：false = 只走 [network]。 */
+    /** 见 SshConnector.connect：false = 只走 [via]（或路由的网络），不按主机的备用网络切换。 */
     failover: Boolean = true,
-): String? = connector.connect(host, jumpHost, network, dialHost = dialHost, failover = failover).use { connected ->
-    execTmuxChannel(connected.client, command)
+    via: NetworkSummary? = null,
+): String? = connector.connect(binding, dialHost = dialHost, failover = failover, via = via).use { connected ->
+    execTmuxChannel(connected.exec, command)
 }
+
+internal fun runTmuxCommand(exec: SshExec, command: String): SshExecOutcome =
+    exec.open().use { it.run(command, timeoutSeconds = 10) }
 
 /** No PTY, no retry, and no success from partial output, nonzero status or a missing close. */
-internal fun execTmuxChannel(client: SSHClient, command: String): String? = client.startSession().use { session ->
-    session.exec(command).use { child ->
-        child.join(10, TimeUnit.SECONDS)
-        if (child.isOpen || child.exitStatus != 0) null else readTmuxResult(child.inputStream)
-    }
+internal fun SshExecOutcome.tmuxOutput(): String? = when (this) {
+    SshExecOutcome.StillOpen -> null
+    is SshExecOutcome.Closed -> stdout.takeIf { exitStatus == 0 }
 }
 
-internal fun supportsTmuxObserver(client: SSHClient): TmuxObserverCapability = runCatching {
-    val output = execTmuxChannel(client, TmuxRemote.capabilityCommand())
+internal fun execTmuxChannel(exec: SshExec, command: String): String? =
+    runTmuxCommand(exec, command).tmuxOutput()
+
+internal fun supportsTmuxObserver(exec: SshExec): TmuxObserverCapability = runCatching {
+    val output = execTmuxChannel(exec, TmuxRemote.capabilityCommand())
         ?: return@runCatching TmuxObserverCapability.Failure
     parseTmuxObserverCapability(output)
 }.getOrDefault(TmuxObserverCapability.Failure)
 
-internal fun parseTmuxObserverCapability(output: String): TmuxObserverCapability {
-    if (output.length > 262_144) return TmuxObserverCapability.Failure
-    val normalized = output.replace("\r\n", "\n")
-    if (normalized.any { it.isISOControl() && it != '\n' }) return TmuxObserverCapability.Failure
-    val lines = normalized.split('\n')
-    // The final element is not a complete line. Truncation/conflict is Failure, not Unsupported.
-    val records = lines.dropLast(1).filter { it.startsWith("__MOKE_TMUX_V1__|") }
-    if (records.size != 1 || lines.last().startsWith("__MOKE_TMUX_V1__|")) return TmuxObserverCapability.Failure
-    return when (records.single()) {
-        "__MOKE_TMUX_V1__|CAPABILITY|SUPPORTED" -> TmuxObserverCapability.Supported
-        "__MOKE_TMUX_V1__|CAPABILITY|UNSUPPORTED" -> TmuxObserverCapability.Unsupported
-        else -> TmuxObserverCapability.Failure
-    }
+/** Truncation or conflicting records are Failure, never Unsupported. */
+internal fun parseTmuxObserverCapability(output: String): TmuxObserverCapability = when (tmuxProbeCapability(output)) {
+    TmuxProbeCapability.SUPPORTED -> TmuxObserverCapability.Supported
+    TmuxProbeCapability.UNSUPPORTED -> TmuxObserverCapability.Unsupported
+    TmuxProbeCapability.FAILURE -> TmuxObserverCapability.Failure
 }
 
 internal data class TmuxStartup(
@@ -84,22 +75,4 @@ internal fun tmuxStartup(
             TmuxStartup(TmuxRemote.launch(scripts, observerNonce, effectiveStartup), observerNonce, result)
         else TmuxStartup(effectiveStartup, capability = result)
     }.getOrElse { TmuxStartup(effectiveStartup, capability = TmuxObserverCapability.Failure) }
-}
-
-internal fun readTmuxResult(input: InputStream, limit: Int = 262_144): String? {
-    require(limit >= 0)
-    val output = ByteArrayOutputStream()
-    val buffer = ByteArray(4096)
-    while (true) {
-        val count = input.read(buffer)
-        if (count < 0) break
-        if (count > limit - output.size()) return null
-        output.write(buffer, 0, count)
-    }
-    return runCatching {
-        Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(output.toByteArray())).toString()
-    }.getOrNull()
 }

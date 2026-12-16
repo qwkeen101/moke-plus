@@ -8,10 +8,15 @@ import androidx.lifecycle.viewModelScope
 import com.briqt.moke.MokeApplication
 import com.briqt.moke.R
 import com.briqt.moke.localized
+import com.briqt.moke.terminal.sftp.EnqueueResult
+import com.briqt.moke.data.HostSummary
+import com.briqt.moke.data.KeySummary
+import com.briqt.moke.data.NetworkSummary
+import com.briqt.moke.data.summaries
+import com.briqt.moke.data.summary
+import com.briqt.moke.data.readyItems
 import com.briqt.moke.data.Host
 import com.briqt.moke.terminal.HostKeyChangePrompt
-import com.briqt.moke.terminal.ImageUploadProgress
-import com.briqt.moke.terminal.TerminalImages
 import com.briqt.moke.terminal.HostKeyPrompt
 import com.briqt.moke.terminal.KnownHosts
 import com.briqt.moke.terminal.MokeTransferService
@@ -42,7 +47,7 @@ import com.briqt.moke.data.SessionPersistence
 import com.briqt.moke.data.SettingsStore
 import com.briqt.moke.data.ThemeMode
 import com.briqt.moke.data.UserFont
-import com.briqt.moke.data.resolveRoute
+import com.briqt.moke.data.resolveRouteSummaries
 import com.briqt.moke.data.hostsUsingKey
 import com.briqt.moke.data.hostsUsingNetwork
 import com.briqt.moke.data.migrateInlineKeysIfNeeded
@@ -98,6 +103,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -189,22 +195,30 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     private val _openSessionsRequest = MutableStateFlow<OpenSessionsRequest?>(null)
     val openSessionsRequest: StateFlow<OpenSessionsRequest?> = _openSessionsRequest.asStateFlow()
     fun requestOpenSessions(sessionId: String? = null) { _openSessionsRequest.value = OpenSessionsRequest(sessionId) }
+
+    internal val pendingAttachmentPick = MutableStateFlow<AttachmentPick?>(null)
+
+    /** Files shared from another app, waiting for the user to pick the session they go to. */
+    private val _shareUpload = MutableStateFlow<ShareUpload?>(null)
+    internal val shareUpload = _shareUpload.asStateFlow()
+    fun requestShareUpload(uris: List<android.net.Uri>) { _shareUpload.value = ShareUpload(uris.toList()) }
+    internal fun consumeShareUpload(request: ShareUpload): Boolean = _shareUpload.compareAndSet(request, null)
     fun consumeOpenSessions() { _openSessionsRequest.value = null }
 
     /** [sessionId] 非空 = 指明要回到哪个会话（终端提醒）；为空 = 按会话数决定落点（保活通知）。 */
     data class OpenSessionsRequest(val sessionId: String?)
 
     /** 主机 / 网络列表的三态（加载中、解不开、已读到）。 */
-    val hostsState: StateFlow<ListState<Host>> = store.state
+    val hostsState: StateFlow<ListState<HostSummary>> = store.summaries
         .stateIn(viewModelScope, SharingStarted.Eagerly, ListState.Loading)
-    val hosts: StateFlow<List<Host>> = hostsState
+    val hosts: StateFlow<List<HostSummary>> = hostsState
         .map { (it as? ListState.Ready)?.items.orEmpty() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val networksState: StateFlow<ListState<NetworkEntry>> = networkStore.state
+    val networksState: StateFlow<ListState<NetworkSummary>> = networkStore.summaries
         .stateIn(viewModelScope, SharingStarted.Eagerly, ListState.Loading)
-    val keysState: StateFlow<ListState<KeyEntry>> = keyStore.state
+    val keysState: StateFlow<ListState<KeySummary>> = keyStore.summaries
         .stateIn(viewModelScope, SharingStarted.Eagerly, ListState.Loading)
-    val keys: StateFlow<List<KeyEntry>> = keysState
+    val keys: StateFlow<List<KeySummary>> = keysState
         .map { (it as? ListState.Ready)?.items.orEmpty() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -299,12 +313,19 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     /** 主机密钥变更（非空=询问是否清除已保存的指纹）。 */
     val hostKeyChange: StateFlow<HostKeyChangePrompt.Request?> = HostKeyChangePrompt.pending
 
-    fun clearChangedFingerprint(target: String) {
-        knownHosts.forget(target)
-        HostKeyChangePrompt.dismiss()
+    /** Clears only the fingerprint the dialog showed; a record changed meanwhile is left alone. */
+    fun clearChangedFingerprint(request: HostKeyChangePrompt.Request) = viewModelScope.launch {
+        val claimed = HostKeyChangePrompt.claim(request.id) ?: return@launch
+        when (val commit = withContext(Dispatchers.IO) { knownHosts.compareAndSet(claimed.target, claimed.saved, null) }) {
+            KnownHosts.Commit.Written, KnownHosts.Commit.AlreadyDone -> Unit
+            // Show what is stored now; if that is already the server's current key there is nothing to clear.
+            is KnownHosts.Commit.Conflict -> commit.current?.takeIf { it != claimed.current }
+                ?.let { HostKeyChangePrompt.offerIfIdle(claimed.target, it, claimed.current) }
+            KnownHosts.Commit.NotSaved, KnownHosts.Commit.Cancelled -> _networkNotice.value = str(R.string.hostkey_clear_failed)
+        }
     }
 
-    fun dismissHostKeyChange() = HostKeyChangePrompt.dismiss()
+    fun dismissHostKeyChange(request: HostKeyChangePrompt.Request) = HostKeyChangePrompt.dismiss(request.id)
     /** 检查更新是否包含预发布版（关于页开关）。 */
     val includePrerelease: StateFlow<Boolean> = settings.includePrerelease
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -327,7 +348,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     val updateDownload: StateFlow<UpdateDownloadState> = _updateDownload.asStateFlow()
     private var updateDownloadJob: Job? = null
 
-    private suspend fun resolveUpdateProxy(): NetworkEntry? {
+    private suspend fun resolveUpdateProxy(): NetworkSummary? {
         val id = settings.updateNetworkId.first().trim()
         if (id.isEmpty()) return null
         val ready = networksState.first { it !is ListState.Loading }
@@ -427,11 +448,19 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    suspend fun saveKey(entry: KeyEntry, editing: Boolean): StoreResult<KeyEntry> = storeMutex.withLock {
-        keyStore.commit(entry, editing)
+    private fun <T> ListState<T>.forEditing(matches: (T) -> Boolean): StoreResult<T> =
+        if (this !is ListState.Ready) StoreResult.Failed(StoreFailure.UNREADABLE)
+        else items.firstOrNull(matches)?.let { StoreResult.Saved(it) } ?: StoreResult.Failed(StoreFailure.MISSING)
+
+    internal suspend fun hostForEditing(id: String) = store.state.first().forEditing { it.id == id }
+    internal suspend fun networkForEditing(id: String) = networkStore.state.first().forEditing { it.id == id }
+    internal suspend fun keyForEditing(id: String) = keyStore.state.first().forEditing { it.id == id }
+
+    suspend fun saveKey(entry: KeyEntry, editing: Boolean, original: KeyEntry? = null): StoreResult<KeyEntry> = storeMutex.withLock {
+        keyStore.commit(entry, editing, original)
     }
 
-    suspend fun deleteKey(entry: KeyEntry): StoreResult<Unit> = storeMutex.withLock {
+    suspend fun deleteKey(entry: KeySummary): StoreResult<Unit> = storeMutex.withLock {
         keyStore.remove(entry.id)
     }
 
@@ -498,10 +527,12 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     val importSuccess: StateFlow<String?> = _importSuccess.asStateFlow()
     fun clearImportSuccess() { _importSuccess.value = null }
 
-    suspend fun saveHost(host: Host, editing: Boolean): StoreResult<Host> = storeMutex.withLock {
-        val previous = hosts.value.firstOrNull { it.id == host.id }
-        val committed = store.commit(host, editing)
+    suspend fun saveHost(host: Host, editing: Boolean, original: Host? = null): StoreResult<Host> = storeMutex.withLock {
+        // moke plus：主、备网络互换时把主机指纹带到新的主网络命名空间下（见 carryFingerprintOnSwap）。
+        val previous = if (editing) (store.state.first() as? ListState.Ready)?.items?.firstOrNull { it.id == host.id } else null
+        val committed = store.commit(host, editing, original)
         if (committed is StoreResult.Saved) carryFingerprintOnSwap(previous, committed.value)
+
         if (committed is StoreResult.Saved && (committed.value.privateKeyPem.isNotEmpty() || committed.value.passphrase.isNotEmpty())) {
             migrateInlineKeysLocked(store, keyStore)
             val migrated = (store.state.first() as? ListState.Ready)?.items?.firstOrNull { it.id == committed.value.id }
@@ -529,17 +560,17 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         if (result is StoreResult.Failed) _networkNotice.value = str(storeFailureMessage(result.reason))
     }
 
-    fun delete(host: Host) = viewModelScope.launch {
+    fun delete(host: HostSummary) = viewModelScope.launch {
         val removed = storeMutex.withLock {
             val res = store.remove(host.id)
             if (res is StoreResult.Saved && !host.isTelnet) {
                 // 同时忘记指纹：否则服务器换密钥后"删除重建连接"依然连不上（指纹按 host:port 存，与条目无关）。
-                val remaining = (store.state.first() as? ListState.Ready)?.items ?: hosts.value
+                val remaining = (store.summaries.first() as? ListState.Ready)?.items ?: hosts.value
                 if (remaining.none {
                         !it.isTelnet && it.id != host.id && it.host == host.host && it.port == host.port && it.fingerprintNamespace == host.fingerprintNamespace
                     }
                 ) {
-                    knownHosts.forget(KnownHosts.idOf(host.host, host.port, host.fingerprintNamespace))
+                    withContext(Dispatchers.IO) { knownHosts.forget(KnownHosts.idOf(host.host, host.port, host.fingerprintNamespace)) }
                 }
             }
             res
@@ -555,7 +586,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     private val networkManager get() = application.networks
 
     /** 已保存的网络（读不出来或还在读时为空；那两种情况由 [networksState] 区分）。 */
-    val networks: StateFlow<List<NetworkEntry>> = networksState
+    val networks: StateFlow<List<NetworkSummary>> = networksState
         .map { (it as? ListState.Ready)?.items.orEmpty() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -579,10 +610,10 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     private val networkLogins by lazy {
         NetworkLoginController(viewModelScope, ::saveNetwork, object : NetworkLoginBackend {
-            override suspend fun prepare(entry: NetworkEntry): StoreResult<NetworkEntry> = prepareTmuxNetworkIdentity(entry)
-            override fun hold(entry: NetworkEntry, attempt: Long) = networkManager.holdLogin(entry, attempt)
-            override fun begin(entry: NetworkEntry, authKey: String, attempt: Long): String = networkManager.beginLogin(entry, authKey, attempt)
-            override fun end(entry: NetworkEntry, attempt: Long) = networkManager.endLogin(entry, attempt)
+            override suspend fun prepare(entry: NetworkSummary): StoreResult<NetworkSummary> = prepareTmuxNetworkIdentity(entry)
+            override fun hold(entry: NetworkSummary, attempt: Long) = networkManager.holdLogin(entry, attempt)
+            override fun begin(entry: NetworkSummary, authKey: String, attempt: Long): String = networkManager.beginLogin(entry, authKey, attempt)
+            override fun end(entry: NetworkSummary, attempt: Long) = networkManager.endLogin(entry, attempt)
         }) { t -> when (t) {
             is NetworkLoginPreparationException -> str(storeFailureMessage(t.reason))
             is NetworkException -> t.describe(getApplication())
@@ -598,7 +629,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     val networkNotice: StateFlow<String?> = _networkNotice.asStateFlow()
     fun consumeNetworkNotice() { _networkNotice.value = null }
 
-    suspend fun tailnetDevices(entry: NetworkEntry): List<com.briqt.moke.net.TailnetDevice> = withContext(Dispatchers.IO) {
+    suspend fun tailnetDevices(entry: NetworkSummary): List<com.briqt.moke.net.TailnetDevice> = withContext(Dispatchers.IO) {
         networkManager.devices(entry)
     }
 
@@ -684,34 +715,38 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun loginTailnet(entry: NetworkEntry, authKey: String, editing: Boolean): StoreResult<NetworkEntry> =
-        networkLogins.login(entry, authKey, editing)
+        if (entry.kind != NetworkKind.TAILSCALE || entry.summary().invalidControl) StoreResult.Failed(StoreFailure.INVALID)
+        else networkLogins.login(entry, authKey, editing)
 
     fun reopenLoginUrl(id: String) = networkLogins.reopen(id)
-    fun cancelLogin(entry: NetworkEntry) = networkLogins.cancel(entry)
+    fun cancelLogin(entry: NetworkEntry) = networkLogins.cancel(entry.summary())
 
     /** Durable revision + preference invalidation precede any replacement of a tailnet identity. */
-    private suspend fun prepareTmuxNetworkIdentity(entry: NetworkEntry): StoreResult<NetworkEntry> =
+    private suspend fun prepareTmuxNetworkIdentity(entry: NetworkSummary): StoreResult<NetworkSummary> =
         storeMutex.withLock {
             val state = networkStore.state.first()
             if (state !is ListState.Ready) return@withLock StoreResult.Failed(StoreFailure.UNREADABLE)
             val current = state.items.singleOrNull { it.id == entry.id }
                 ?: return@withLock StoreResult.Failed(StoreFailure.MISSING)
-            if (current.kind != entry.kind || current.controlUrl != entry.controlUrl) {
+            if (current.kind != entry.kind || current.summary().let { it.controlUrl != entry.controlUrl || it.invalidControl != entry.invalidControl }) {
                 return@withLock StoreResult.Failed(StoreFailure.CONFLICT)
             }
             sessions.invalidateTmuxNetwork(entry.id)
             val advanced = if (current.kind == NetworkKind.TAILSCALE) networkStore.advanceTailnetIdentity(entry.id)
                 else StoreResult.Saved(current)
-            if (advanced is StoreResult.Failed) return@withLock advanced
+            val updated = when (advanced) {
+                is StoreResult.Failed -> return@withLock advanced
+                is StoreResult.Saved -> advanced.value.summary()
+            }
             when (val cleared = store.clearTmuxMemoryForNetwork(entry.id)) {
                 is StoreResult.Failed -> cleared
-                is StoreResult.Saved -> advanced
+                is StoreResult.Saved -> StoreResult.Saved(updated)
             }
         }
 
     suspend fun logoutTailnet(entry: NetworkEntry): StoreResult<Unit> = viewModelScope.async {
         cancelLogin(entry)
-        when (val prepared = prepareTmuxNetworkIdentity(entry)) {
+        when (val prepared = prepareTmuxNetworkIdentity(entry.summary())) {
             is StoreResult.Failed -> prepared
             is StoreResult.Saved -> {
                 closeSessionsUsing(entry.id)
@@ -722,7 +757,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun deleteNetwork(entry: NetworkEntry): StoreResult<Unit> = viewModelScope.async {
         cancelLogin(entry)
-        when (val prepared = prepareTmuxNetworkIdentity(entry)) {
+        when (val prepared = prepareTmuxNetworkIdentity(entry.summary())) {
             is StoreResult.Failed -> prepared
             is StoreResult.Saved -> {
                 when (val removed = storeMutex.withLock { networkStore.remove(entry.id) }) {
@@ -860,6 +895,20 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 测已保存的代理（列表、主机编辑页只拿得到摘要）：按 id + 版本从存储里取出完整条目再测，
+     * 结果按 id 记，也给「自动走延迟低的」用。
+     */
+    fun testSavedLatency(targets: List<NetworkSummary>) {
+        val wanted = targets.filter { it.isNode }
+        if (wanted.isEmpty()) return
+        viewModelScope.launch {
+            val stored = (networkStore.state.first() as? ListState.Ready)?.items.orEmpty()
+            val entries = wanted.mapNotNull { s -> stored.firstOrNull { it.id == s.id && it.revision == s.revision } }
+            testLatency(entries.map { it.id to it })
+        }
+    }
+
     /** 丢掉某个前缀下的结果（离开订阅选择页、编辑页时）。 */
     fun clearLatency(prefix: String) {
         _latency.update { m -> m.filterKeys { !it.startsWith(prefix) } }
@@ -875,7 +924,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
                 // Restore commits the removal after the runtime cleanup succeeds.
                 override suspend fun deleteNetwork(entry: NetworkEntry) = logoutTailnet(entry)
                 override suspend fun resetTailnetIdentity(entry: NetworkEntry) = logoutTailnet(entry)
-                override suspend fun hasLoggedIn(entry: NetworkEntry): Boolean = withContext(Dispatchers.IO) { networkManager.hasLoggedIn(entry) }
+                override suspend fun hasLoggedIn(entry: NetworkEntry): Boolean = withContext(Dispatchers.IO) { networkManager.hasLoggedIn(entry.summary()) }
                 override fun refreshNetworks() { refreshNetworksOnce() }
                 override fun defaultDeviceName(): String = NetworkManager.defaultDeviceName()
             },
@@ -892,16 +941,60 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         data class Ready(val settings: com.briqt.moke.sync.SyncSettings?) : SyncSettingsState
     }
 
-    /** 最近一次恢复的结果（按文件名），离开详情页去登录网络再回来时仍能看到。 */
-    private val _lastRestore = MutableStateFlow<Pair<String, com.briqt.moke.sync.ApplyResult>?>(null)
-    val lastRestore: StateFlow<Pair<String, com.briqt.moke.sync.ApplyResult>?> = _lastRestore.asStateFlow()
+    /**
+     * 一次恢复：属于 ViewModel，页面离开、旋转都不影响它跑完。[visit] 是打开详情页的那一次访问，
+     * 结果只给同一次访问看（去登录网络再回来仍是同一次；从列表重新进入就是新的访问）。
+     */
+    data class RestoreRun(val visit: String, val result: com.briqt.moke.sync.ApplyResult?)
 
-    suspend fun applyRestore(name: String, plan: com.briqt.moke.sync.RestorePlan, bundle: com.briqt.moke.sync.SyncBundle): com.briqt.moke.sync.ApplyResult =
-        viewModelScope.async { sync.apply(plan, bundle) }.await().also { _lastRestore.value = name to it }
+    enum class BackupOp { RESTORE, DELETE }
 
-    fun clearLastRestore() { _lastRestore.value = null }
+    private val _restoreRun = MutableStateFlow<RestoreRun?>(null)
+    val restoreRun: StateFlow<RestoreRun?> = _restoreRun.asStateFlow()
 
-    private suspend fun forgetNetwork(entry: NetworkEntry): StoreResult<Unit> = withContext(Dispatchers.IO) {
+    /** 恢复与删除互斥，同一时间只允许一个。 */
+    private val _backupOp = MutableStateFlow<BackupOp?>(null)
+    val backupOp: StateFlow<BackupOp?> = _backupOp.asStateFlow()
+
+    fun startRestore(visit: String, plan: com.briqt.moke.sync.RestorePlan, bundle: com.briqt.moke.sync.SyncBundle): Boolean {
+        if (!_backupOp.compareAndSet(null, BackupOp.RESTORE)) return false
+        _restoreRun.value = RestoreRun(visit, null)
+        viewModelScope.launch {
+            var result: com.briqt.moke.sync.ApplyResult? = null
+            try {
+                result = sync.apply(plan, bundle)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Reported below as failed.
+            } finally {
+                // Never leave the page on "restoring": an interrupted run is reported as failed.
+                _restoreRun.value = RestoreRun(visit, result
+                    ?: com.briqt.moke.sync.ApplyResult(plan.categories.associateWith { com.briqt.moke.sync.StepOutcome.Failed }, emptyList(), false))
+                if (result?.languageChanged == true) _restoredLanguagePending.value = true
+                _backupOp.value = null
+            }
+        }
+        return true
+    }
+
+    /** null：另一项恢复或删除正在进行。 */
+    suspend fun deleteBackup(name: String): com.briqt.moke.sync.SyncOutcome<Unit>? {
+        if (!_backupOp.compareAndSet(null, BackupOp.DELETE)) return null
+        return viewModelScope.async {
+            try { sync.delete(name) } finally { _backupOp.value = null }
+        }.await()
+    }
+
+    /** A restored language waits until the backup page is left, so the result stays readable. */
+    private val _restoredLanguagePending = MutableStateFlow(false)
+    val restoredLanguagePending: StateFlow<Boolean> = _restoredLanguagePending.asStateFlow()
+
+    fun consumeRestoredLanguage(): Boolean = _restoredLanguagePending.getAndUpdate { false }
+
+    fun clearRestore(visit: String) = _restoreRun.update { if (it?.visit == visit && it.result != null) null else it }
+
+    private suspend fun forgetNetwork(entry: NetworkSummary): StoreResult<Unit> = withContext(Dispatchers.IO) {
         try {
             val ok = networkManager.forget(entry)
             if (!ok) _networkNotice.value = str(R.string.network_logout_offline, entry.name)
@@ -932,11 +1025,11 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     /** 点主机连接之前、本地就能知道的问题（不必开一个注定失败的会话）。 */
     sealed interface Preflight {
         data object Ok : Preflight
-        data class NeedsLogin(val network: NetworkEntry, val expired: Boolean) : Preflight
+        data class NeedsLogin(val network: NetworkSummary, val expired: Boolean) : Preflight
         data class Refused(val reason: String, val recovery: NetworkRecovery? = null) : Preflight
     }
 
-    fun preflight(host: Host): Preflight {
+    fun preflight(host: HostSummary): Preflight {
         val route = routeOf(host.id)
         if (route !is Route.Ok) return Preflight.Refused(route.refusalText(getApplication()).orEmpty(), route.recovery)
         val net = route.network ?: return Preflight.Ok
@@ -958,18 +1051,27 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 该主机已记录的指纹（null=还没记录）。 */
-    fun savedFingerprint(host: Host): String? =
+    fun savedFingerprint(host: HostSummary): String? =
         if (host.isTelnet) null else knownHosts.stored(KnownHosts.idOf(host.host, host.port, host.fingerprintNamespace))
 
-    /** 显式忘记指纹：服务器换过密钥时的自救路径（编辑页动作）。 */
-    fun clearFingerprint(host: Host) {
-        if (!host.isTelnet) knownHosts.forget(KnownHosts.idOf(host.host, host.port, host.fingerprintNamespace))
+    /**
+     * 显式忘记指纹：服务器换过密钥时的自救路径（编辑页动作）。只清除页面显示的 [expected]；
+     * 返回 false 表示记录已被改过或未能保存，页面应重新读取。
+     */
+    suspend fun clearFingerprint(host: HostSummary, expected: String): Boolean {
+        if (host.isTelnet) return false
+        val id = KnownHosts.idOf(host.host, host.port, host.fingerprintNamespace)
+        val commit = withContext(Dispatchers.IO) { knownHosts.compareAndSet(id, expected, null) }
+        return commit == KnownHosts.Commit.Written || commit == KnownHosts.Commit.AlreadyDone
     }
 
     /** 复制主机为新条目（label 加「副本」，新 id，清空最近连接时间与 tmux 绑定记忆）。 */
-    fun duplicate(host: Host) = viewModelScope.launch {
+    fun duplicate(host: HostSummary) = viewModelScope.launch {
         val result = storeMutex.withLock {
-            val source = (store.state.first() as? ListState.Ready)?.items?.firstOrNull { it.id == host.id } ?: host
+            val source = when (val record = hostForEditing(host.id)) {
+                is StoreResult.Failed -> return@withLock record
+                is StoreResult.Saved -> record.value
+            }
             val copy = source.copy(
                 id = java.util.UUID.randomUUID().toString(),
                 label = (source.label.ifBlank { source.displayName }) + " " + str(R.string.duplicate_suffix),
@@ -1008,7 +1110,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 手动拖动重排：持久化新的连接顺序（组内拖动 / 无分组平铺拖动均走此处）。 */
-    fun reorderHosts(newOrder: List<Host>) = viewModelScope.launch {
+    fun reorderHosts(newOrder: List<HostSummary>) = viewModelScope.launch {
         if (!runCatching { storeMutex.withLock { store.reorder(newOrder.map { it.id }) } }.getOrDefault(false)) {
             _networkNotice.value = str(R.string.store_failure_io)
         }
@@ -1155,8 +1257,9 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             val creator = if (!ended) source else storeMutex.withLock {
                 if (sessions.get(source.id) !== source || routeForTmuxOpen(source) == null) return@withTmuxOpening null
                 sessions.open(
-                    host = route.host.copy(persistence = SessionPersistence.NONE, loginCommand = "", forwardPorts = ""),
+                    host = route.host.copy(persistence = SessionPersistence.NONE, forwardPorts = ""),
                     jumpHost = route.jump, network = route.network, observeTmux = true, ephemeral = true,
+                    sshInsteadOfMosh = source.sshInsteadOfMosh,
                     startupCommand = "sh -c 'while IFS= read -r moke_unused; do :; done'",
                 ).also { temporary = it; it.session.updateSize(80, 24, 0, 0) }
             }
@@ -1193,7 +1296,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         return false
     }
 
-    suspend fun reconnectSession(source: TermSession): String {
+    /** [useSsh]: open this time over SSH because the server has no mosh-server; saved host settings stay as they are. */
+    suspend fun reconnectSession(source: TermSession, useSsh: Boolean = false): String {
         tmuxSheets.invalidate(source.scopeKey)
         val epoch = sessions.nextTmuxChoice(source.host.id)
         return storeMutex.withLock {
@@ -1205,10 +1309,11 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
             val picker = intent == TmuxIntent.None && ok?.host?.persistence == SessionPersistence.TMUX
             val host = ok?.host ?: source.host
             val session = sessions.open(
-                host = if (picker) host.copy(loginCommand = "") else host,
+                host = host, suppressLogin = picker,
                 jumpHost = ok?.jump, network = ok?.network,
                 refusal = route.refusalText(getApplication()),
                 tmuxIntent = intent, rememberEpoch = epoch, observeTmux = picker || intent != TmuxIntent.None,
+                sshInsteadOfMosh = useSsh || source.sshInsteadOfMosh,
             ).also {
                 it.recovery.value = route.recovery
                 it.setTitleOverrides(source.customPrefix.value, source.customTitle.value)
@@ -1219,16 +1324,16 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Only update the timestamp, never overwrite an edited profile with a terminal's old snapshot. */
-    fun touchHost(host: Host) = viewModelScope.launch {
+    fun touchHost(host: HostSummary) = viewModelScope.launch {
         store.update(host.id) { it.copy(lastConnectedAt = System.currentTimeMillis()) }
     }
 
-    suspend fun openSession(host: Host): String {
+    suspend fun openSession(host: HostSummary): String {
         val epoch = sessions.nextTmuxChoice(host.id)
         return storeMutex.withLock { openSessionLocked(host, epoch) }
     }
 
-    private suspend fun openSessionLocked(host: Host, epoch: Long): String {
+    private suspend fun openSessionLocked(host: HostSummary, epoch: Long): String {
         val route = sessions.storedRouteOf(host.id)
         val ok = route as? Route.Ok
         val current = ok?.host ?: host
@@ -1237,7 +1342,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         val intent = TmuxIntent.None
         val picker = TmuxLaunchPolicy.requestsPicker(route)
         val ts = sessions.open(
-            host = if (picker) current.copy(loginCommand = "") else current,
+            host = current, suppressLogin = picker,
             jumpHost = ok?.jump, network = ok?.network, refusal = route.refusalText(getApplication()),
             tmuxIntent = intent,
             rememberEpoch = epoch, observeTmux = picker,
@@ -1277,18 +1382,18 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         val ts = sessions.open(
             host = ok?.host ?: source.host, jumpHost = ok?.jump, network = ok?.network,
             refusal = route.refusalText(getApplication()), carryFrom = source.takeIf { sessions.routeMatches(it, route) },
+            sshInsteadOfMosh = sessions.keepsSshFallback(source, route),
         ).also { it.recovery.value = route.recovery }
         ts.id
     }
 
     /**
-     * 这台主机现在怎么连（唯一入口，见 [resolveRoute]）：失效的跳板机或网络一律拒连，
+     * 这台主机现在怎么连（唯一入口，见 [resolveRouteSummaries]）：失效的跳板机或网络一律拒连，
      * 不再像过去那样把被删除的跳板机静默当成直连。
      */
-    private fun routeOf(hostId: String): Route = resolveRoute(hostId, hostsState.value, networksState.value, keysState.value)
+    private fun routeOf(hostId: String): Route = resolveRouteSummaries(hostId, hostsState.value, networksState.value, keysState.value)
 
     fun closeSession(id: String) {
-        cancelImageUpload(id)
         sessions.get(id)?.let { tmuxSheets.invalidate(it.scopeKey) }
         sheetEndJobs.remove(id)?.cancel()
         sessions.close(id)
@@ -1313,7 +1418,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, FilesSort.NAME)
 
     /** 打开文件页；[from] 非空时尝试以该会话当前目录为起点。 */
-    fun openFiles(host: Host, from: TermSession? = null) {
+    fun openFiles(host: HostSummary, from: TermSession? = null) {
         if (host.isTelnet) return
         invalidateUploadSelection()
         val route = routeOf(host.id)
@@ -1322,8 +1427,63 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         filesController.open(ok?.host ?: host, ok?.jump, ok?.network, from, route.refusalText(getApplication()), route.recovery, epoch)
     }
 
+    internal fun canPreviewPath(ts: TermSession): Boolean = sessions.previewRoute(ts, routeOf(ts.host.id)) != null
+
+    /** Working directory for relative paths in this session's output, from evidence already on the device. */
+    internal fun terminalDirectory(ts: TermSession): com.briqt.moke.terminal.TerminalDirectory? {
+        val route = sessions.previewRoute(ts, routeOf(ts.host.id)) ?: return null
+        return localDirectoryEvidence(ts, com.briqt.moke.data.TmuxTargetStamp.of(route.host, route.jump, route.network))
+    }
+
+    /**
+     * Re-observes the evidence a relative path was resolved against; false when it no longer holds. A pane
+     * directory needs a new tmux read, started after this call and successful, that still shows the same server,
+     * session, client and pane with the same directory, alone in its window with its shell showing.
+     */
+    internal suspend fun confirmTerminalDirectory(ts: TermSession, source: com.briqt.moke.terminal.TerminalDirectory): Boolean {
+        if (source.pane) {
+            val frozen = source.observed ?: return false
+            val fresh = try {
+                ts.tmuxCoordinator.freshPane()
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (_: Exception) {
+                null
+            } ?: return false
+            if (fresh.generation <= frozen.generation || !TerminalPathProbe.stillCurrentPane(frozen, fresh) ||
+                !fresh.pane.vouchesForOutput) return false
+        }
+        return terminalDirectory(ts)?.takeIf { it.ready }?.key == source.key
+    }
+
+    /** What a terminal preview reads from: the connection target the Files page would use, as the app labels it. */
+    internal fun terminalPreviewTarget(ts: TermSession): String? {
+        val route = sessions.previewRoute(ts, routeOf(ts.host.id)) ?: return null
+        val via = route.jump?.let { str(R.string.tmux_via_jump, it.displayName) }.orEmpty()
+        return tmuxTargetLabel("SFTP", route.host.username, route.host.host, route.host.port, via)
+    }
+
+    internal suspend fun openTerminalPreview(
+        ts: TermSession, path: String, retry: Boolean = false, stillVisible: () -> Boolean,
+    ): Boolean {
+        if (!path.startsWith('/') || path.startsWith("//")) return false
+        val route = sessions.previewRoute(ts, sessions.storedRouteOf(ts.host.id)) ?: return false
+        if (!stillVisible()) return false
+        if (retry) {
+            val viewer = fileViewerState.value
+            if (!viewer.active || viewer.path != path || viewer.loading || viewer.saving ||
+                filesController.terminalPreviewSessionId != ts.id) return false
+            filesController.resume(route.host, route.jump, route.network, networkEpoch = ts.scopeKey.networkEpoch)
+            filesController.retryViewer()
+        } else {
+            invalidateUploadSelection()
+            filesController.openTerminalViewer(ts, route, path)
+        }
+        return true
+    }
+
     /** 从连接列表打开文件页：自动从同目标存活会话选取最近活动目录提示，不绑定终端回写入口。 */
-    fun openHostFiles(host: Host) {
+    fun openHostFiles(host: HostSummary) {
         if (host.isTelnet) return
         invalidateUploadSelection()
         val route = routeOf(host.id)
@@ -1359,15 +1519,17 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         filesController.retry(ok?.host ?: host, ok?.jump, ok?.network, route.refusalText(getApplication()), route.recovery, epoch)
     }
 
-    suspend fun filesResumeForRecovery(hostId: String) {
+    suspend fun filesResumeForRecovery(hostId: String): Boolean {
+        if (filesController.terminalPreviewSessionId != null) return false
         val before = filesState.value
-        val host = before.host?.takeIf { it.id == hostId } ?: return
+        val host = before.host?.takeIf { it.id == hostId } ?: return false
         val route = sessions.storedRouteOf(hostId)
         currentCoroutineContext().ensureActive()
-        if (filesState.value !== before) return
+        if (filesState.value !== before) return false
         val ok = route as? Route.Ok
         val epoch = sessions.networkEpoch(ok?.network?.id)
         filesController.resume(ok?.host ?: host, ok?.jump, ok?.network, route.refusalText(getApplication()), route.recovery, epoch)
+        return true
     }
 
     suspend fun filesGoto(path: String): Boolean { invalidateUploadSelection(); return filesController.goto(path) }
@@ -1389,7 +1551,12 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         filesController.openViewer(entry)
     }
     fun closeFileViewer() = filesController.closeViewer()
-    fun retryFileViewer() = filesController.retryViewer()
+    suspend fun retryFileViewer(hostId: String) {
+        val viewer = fileViewerState.value
+        if (!viewer.active || viewer.loading || viewer.saving || filesController.terminalPreviewSessionId != null) return
+        if (filesResumeForRecovery(hostId) && fileViewerState.value === viewer) filesController.retryViewer()
+    }
+
     fun refreshFileViewer() = filesController.refreshViewer()
     fun continueFileViewerPreview() = filesController.continueLargePreview()
     fun cancelFileViewerLargePreview(): Boolean = filesController.cancelLargePreview()
@@ -1399,8 +1566,8 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     fun updateFileViewerEditorState(dirty: Boolean, canUndo: Boolean, canRedo: Boolean) =
         filesController.updateViewerEditorState(dirty, canUndo, canRedo)
     fun saveFileViewerText(content: String) = filesController.saveViewerText(content)
-    fun confirmFileViewerConflictOverwrite() = filesController.confirmViewerConflictOverwrite()
-    fun dismissFileViewerConflict() = filesController.dismissViewerConflict()
+    fun confirmFileViewerConflictOverwrite(requestId: Long) = filesController.confirmViewerConflictOverwrite(requestId)
+    fun dismissFileViewerConflict(requestId: Long) = filesController.dismissViewerConflict(requestId)
     fun clearFileViewerSaveError() = filesController.clearViewerSaveError()
     suspend fun downloadFileForExternalApp(remotePath: String, fileName: String): java.io.File? =
         filesController.downloadForExternalApp(remotePath, fileName)
@@ -1444,27 +1611,42 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun confirmUploadOverwrite() {
-        val pending = _uploadConflict.value ?: return
-        _uploadConflict.value = null
+    fun confirmUploadOverwrite(pending: UploadConflict) {
+        if (!_uploadConflict.compareAndSet(pending, null)) return
         val inspection = pending.inspection ?: return
         viewModelScope.launch { startUpload(pending.uris, inspection, confirmed = true) }
     }
 
-    fun dismissUploadConflict() { _uploadConflict.value = null }
+    fun dismissUploadConflict(pending: UploadConflict) { _uploadConflict.compareAndSet(pending, null) }
 
     private suspend fun startUpload(uris: List<android.net.Uri>, inspection: UploadInspection, confirmed: Boolean) {
         val target = inspection.target
-        val route = sessions.storedRouteOf(target.host.id)
+        val route = sessions.storedRouteOf(target.hostId)
+        if (route is Route.InvalidNetwork) {
+            if (filesState.value.host?.id == target.hostId) refreshFiles(auto = false)
+            return
+        }
         if (!filesController.isUploadTargetCurrent(target) || route !is Route.Ok || !target.destination.matches(route)) {
             _networkNotice.value = str(R.string.files_upload_location_changed)
             return
         }
         val added = transfers.enqueueUpload(
-            target.host, uris, target.directory, names = inspection.names, destination = target.destination,
-            overwriteNames = if (confirmed) inspection.clashes.toSet() else emptySet(),
+            route.host, uris, target.directory, names = inspection.names, destination = target.destination,
+            confirmed = if (confirmed) inspection.confirmedTargets else emptyMap(),
+            current = { filesController.isUploadTargetCurrent(target) },
         )
-        if (added) ensureTransferService() else _networkNotice.value = str(R.string.files_upload_name_invalid)
+        handleEnqueue(target.hostId, added)
+    }
+
+    private fun handleEnqueue(hostId: String, result: EnqueueResult) {
+        when (result) {
+            EnqueueResult.Added -> ensureTransferService()
+            EnqueueResult.InvalidNames -> _networkNotice.value = str(R.string.files_upload_name_invalid)
+            EnqueueResult.TargetChanged -> _networkNotice.value = str(R.string.files_upload_location_changed)
+            is EnqueueResult.Refused -> {
+                if (filesState.value.host?.id == hostId) refreshFiles(auto = false)
+            }
+        }
     }
 
     /** SAF URI 的显示名（拿不到就退回最后一段路径，与传输层同一口径）。 */
@@ -1481,12 +1663,13 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
     fun download(entry: com.briqt.moke.terminal.sftp.RemoteEntry, treeUri: android.net.Uri?) {
         val host = filesState.value.host ?: return
         val destination = filesController.captureDownloadTarget() ?: return
-        transfers.enqueueDownload(host, entry, treeUri, destination)
-        ensureTransferService()
+        viewModelScope.launch {
+            handleEnqueue(host.id, transfers.enqueueDownload(host, entry, treeUri, destination))
+        }
     }
 
-    fun resumeTransfer(id: String) {
-        transfers.retry(id)
+    fun resumeTransfer(id: String, restartId: Long?) {
+        transfers.retry(id, restartId)
         ensureTransferService()
     }
 
@@ -1499,88 +1682,6 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
         val ts = sessions.get(sessionId) ?: return
         if (!ts.alive.value || !ts.dataReady.value || ts.tmuxState.value.targetChanged) return
         ts.session.write(text)
-    }
-
-    /** 把文本当作一次真正的粘贴送进终端（远端开了括号粘贴就按粘贴处理）；条件同 [sendToTerminal]。 */
-    fun pasteToTerminal(sessionId: String, text: String) {
-        val ts = sessions.get(sessionId) ?: return
-        if (text.isEmpty() || !ts.alive.value || !ts.dataReady.value || ts.tmuxState.value.targetChanged) return
-        ts.controller.view?.mokePrepareForUserInput()
-        val emulator = ts.session.emulator
-        if (emulator != null) emulator.paste(text) else ts.session.write(text)
-    }
-
-    /** 一个会话正在进行的图片上传；[cancelled] 由连接线程在两块数据之间读取。 */
-    private class ImageUpload(val cancelled: java.util.concurrent.atomic.AtomicBoolean) {
-        var job: Job? = null
-    }
-
-    // 只在主线程读写。
-    private val imageUploadJobs = mutableMapOf<String, ImageUpload>()
-    private val _imageUploads = MutableStateFlow<Map<String, ImageUploadProgress>>(emptyMap())
-    /** 每个会话正在进行的图片上传进度（每个会话至多一个）。 */
-    val imageUploads: StateFlow<Map<String, ImageUploadProgress>> = _imageUploads.asStateFlow()
-
-    /**
-     * 把图片传到会话所连的服务器（~/.cache/moke/images），成功后在主线程把可插入的路径文本交给 [insert]。
-     * 同一会话同时只跑一个；Telnet 没有 SFTP，直接提示。
-     */
-    fun uploadImages(sessionId: String, uris: List<android.net.Uri>, insert: (String) -> Unit) {
-        if (uris.isEmpty()) return
-        val ts = sessions.get(sessionId) ?: return
-        if (ts.host.isTelnet) {
-            _networkNotice.value = str(R.string.image_upload_telnet)
-            return
-        }
-        if (imageUploadJobs.containsKey(sessionId)) {
-            _networkNotice.value = str(R.string.image_upload_busy)
-            return
-        }
-        val app = getApplication<Application>()
-        val upload = ImageUpload(java.util.concurrent.atomic.AtomicBoolean(false))
-        imageUploadJobs[sessionId] = upload
-        _imageUploads.update { it + (sessionId to ImageUploadProgress(0, uris.size)) }
-        upload.job = viewModelScope.launch {
-            try {
-                val paths = withContext(Dispatchers.IO) {
-                    TerminalImages.upload(
-                        app, ts.host, ts.jumpHost, ts.network, uris,
-                        onProgress = { done, total ->
-                            if (!upload.cancelled.get()) _imageUploads.update { it + (sessionId to ImageUploadProgress(done, total)) }
-                        },
-                        // 阻塞的上传感知不到协程取消，所以把「协程已取消」也当作取消。
-                        cancelled = { upload.cancelled.get() || !isActive },
-                    )
-                }
-                if (!upload.cancelled.get()) insert(TerminalImages.insertable(paths))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: TerminalImages.TooLarge) {
-                _networkNotice.value = str(R.string.image_upload_too_large, com.briqt.moke.terminal.sftp.RemotePath.formatSize(e.limit))
-            } catch (e: Exception) {
-                if (!upload.cancelled.get()) _networkNotice.value = str(R.string.image_upload_failed, describeImageUploadFailure(e))
-            } finally {
-                if (imageUploadJobs[sessionId] === upload) imageUploadJobs.remove(sessionId)
-                // 取消时进度可能在 IO 线程上又被写回一次；只要这个会话没有新的上传，就清掉。
-                if (!imageUploadJobs.containsKey(sessionId)) _imageUploads.update { it - sessionId }
-            }
-        }
-    }
-
-    /** 取消会话的图片上传：不插入任何路径，写了一半的远端文件由上传方删掉。 */
-    fun cancelImageUpload(sessionId: String) {
-        val upload = imageUploadJobs.remove(sessionId) ?: return
-        upload.cancelled.set(true)
-        upload.job?.cancel()
-        _imageUploads.update { it - sessionId }
-    }
-
-    private fun describeImageUploadFailure(e: Exception): String {
-        val failed = e as? TerminalImages.UploadFailed
-        val cause = failed?.cause ?: e
-        val base = cause.connectFailureText(getApplication<Application>()).takeIf { it.isNotBlank() } ?: cause.javaClass.simpleName
-        val notice = failed?.notice
-        return if (notice.isNullOrBlank()) base else "$notice\n$base"
     }
 
     private fun ensureTransferService() {
@@ -1633,6 +1734,7 @@ class MokeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 粘贴图片为路径（默认开启）。 */
     val pasteImagesAsPath: StateFlow<Boolean> = settings.pasteImagesAsPath
+        .onEach { sessions.pasteUploadsEnabled = it }
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
     fun setPasteImagesAsPath(on: Boolean) = viewModelScope.launch { settings.setPasteImagesAsPath(on) }
 

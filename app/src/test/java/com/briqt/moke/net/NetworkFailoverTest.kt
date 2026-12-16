@@ -3,8 +3,13 @@ package com.briqt.moke.net
 import com.briqt.moke.data.Host
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.ProxyType
+import com.briqt.moke.data.summary
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,12 +18,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NetworkFailoverTest {
-    private val primary = NetworkEntry(id = "p", name = "SG 04", kind = NetworkKind.PROXY, proxyType = ProxyType.VLESS,
+    private val primaryEntry = NetworkEntry(id = "p", name = "SG 04", kind = NetworkKind.PROXY, proxyType = ProxyType.VLESS,
         proxyHost = "sg.example", proxyPort = 443)
-    private val backup = NetworkEntry(id = "b", name = "hy2-sg-v6", kind = NetworkKind.PROXY, proxyType = ProxyType.HYSTERIA2,
+    private val backupEntry = NetworkEntry(id = "b", name = "hy2-sg-v6", kind = NetworkKind.PROXY, proxyType = ProxyType.HYSTERIA2,
         proxyHost = "hy.example", proxyPort = 443)
-    private val tailnet = NetworkEntry(id = "t", name = "tailnet", kind = NetworkKind.TAILSCALE)
-    private val host = Host(id = "h", host = "server", username = "root", networkId = "p", backupNetworkId = "b")
+    private val tailnetEntry = NetworkEntry(id = "t", name = "tailnet", kind = NetworkKind.TAILSCALE)
+    private val primary = primaryEntry.summary()
+    private val backup = backupEntry.summary()
+    private val tailnet = tailnetEntry.summary()
+    private val host = Host(id = "h", host = "server", username = "root", networkId = "p", backupNetworkId = "b").summary()
 
     @After fun reset() {
         NetworkFailover.clear()
@@ -26,7 +34,7 @@ class NetworkFailoverTest {
     }
 
     @Test fun `backup applies only to the configured primary proxy`() {
-        val all = listOf(primary, backup, tailnet)
+        val all = listOf(primaryEntry, backupEntry, tailnetEntry)
         assertEquals(backup, backupFor(host, primary, all))
         assertNull("a pinned backup has no backup of its own", backupFor(host, backup, all))
         assertNull(backupFor(host.copy(backupNetworkId = ""), primary, all))
@@ -48,10 +56,10 @@ class NetworkFailoverTest {
     }
 
     @Test fun `candidates keep the configured order unless auto selection finds a faster backup`() {
-        NetworkFailover.entries = listOf(primary, backup)
+        NetworkFailover.entries = listOf(primaryEntry, backupEntry)
         assertEquals(listOf(primary, backup), NetworkFailover.candidates(host, primary))
-        NetworkFailover.record(primary, NodeLatency.Timeout)
-        NetworkFailover.record(backup, NodeLatency.Ok(120))
+        NetworkFailover.record(primaryEntry, NodeLatency.Timeout)
+        NetworkFailover.record(backupEntry, NodeLatency.Ok(120))
         assertEquals("without auto selection the order stays", listOf(primary, backup), NetworkFailover.candidates(host, primary))
         val auto = host.copy(preferFasterNetwork = true)
         assertEquals(listOf(backup, primary), NetworkFailover.candidates(auto, primary))
@@ -59,7 +67,7 @@ class NetworkFailoverTest {
     }
 
     @Test fun `auto selection measures nodes that have no fresh result`() {
-        NetworkFailover.entries = listOf(primary, backup)
+        NetworkFailover.entries = listOf(primaryEntry, backupEntry)
         val measured = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         val order = NetworkFailover.candidates(host.copy(preferFasterNetwork = true), primary) { e ->
             measured += e.id
@@ -70,16 +78,17 @@ class NetworkFailoverTest {
     }
 
     @Test fun `results of an older revision do not count`() {
-        NetworkFailover.entries = listOf(primary.copy(revision = 2), backup)
-        NetworkFailover.record(primary, NodeLatency.Timeout)
-        NetworkFailover.record(backup, NodeLatency.Ok(100))
-        assertNull(NetworkFailover.recent(primary.copy(revision = 2)))
-        assertEquals(listOf(primary.copy(revision = 2), backup),
-            NetworkFailover.candidates(host.copy(preferFasterNetwork = true), primary.copy(revision = 2)))
+        val newer = primaryEntry.copy(revision = 2)
+        NetworkFailover.entries = listOf(newer, backupEntry)
+        NetworkFailover.record(primaryEntry, NodeLatency.Timeout)
+        NetworkFailover.record(backupEntry, NodeLatency.Ok(100))
+        assertNull(NetworkFailover.recent(newer.summary()))
+        assertEquals(listOf(newer.summary(), backup),
+            NetworkFailover.candidates(host.copy(preferFasterNetwork = true), newer.summary()))
     }
 
     @Test fun `no network means direct only`() {
-        assertEquals(listOf<NetworkEntry?>(null), NetworkFailover.candidates(host, null))
+        assertEquals(listOf<NetworkSummary?>(null), NetworkFailover.candidates(host, null))
     }
 
     @Test fun `only network-layer failures switch networks`() {
@@ -88,5 +97,12 @@ class NetworkFailoverTest {
         assertTrue(IOException("ssh", NetworkException("PROXY_TLS", primary, "x")).worthFailover())
         assertFalse(NetworkException("TARGET_REFUSED", primary, "x").worthFailover())
         assertFalse(IOException("auth failed").worthFailover())
+    }
+
+    @Test fun `a stalled stream through a network also switches, but not without one`() {
+        assertTrue(SocketTimeoutException("read").worthFailover(viaNetwork = true))
+        assertTrue(SocketException("reset").worthFailover(viaNetwork = true))
+        assertFalse("the target refused: the network worked", ConnectException("refused").worthFailover(viaNetwork = true))
+        assertFalse("a direct connection has nothing to switch to", SocketTimeoutException("read").worthFailover())
     }
 }

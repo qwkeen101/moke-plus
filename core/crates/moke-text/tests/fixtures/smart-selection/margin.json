@@ -1,0 +1,13 @@
+{
+  "source": "Constructed full-width line without a wrap marker, followed by an empty row: it may be cut, and since even its host may be cut it can only be copied, after the user picks it.",
+  "columns": 20,
+  "stream": "see https://test.org",
+  "rows": [
+    "see https://test.org"
+  ],
+  "target": "https://test.org",
+  "start": 4,
+  "end": 20,
+  "action": "copy",
+  "may_be_cut": true
+}

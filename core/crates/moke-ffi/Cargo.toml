@@ -9,8 +9,15 @@ publish.workspace = true
 name = "moke_core"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+vt-review = ["dep:moke-vt"]
+
 [dependencies]
+moke-vt = { path = "../moke-vt", optional = true }
+moke-domain.workspace = true
+moke-text.workspace = true
 moke-pty = { workspace = true }
+moke-ssh = { workspace = true }
 moke-sync = { workspace = true }
 moke-telnet = { workspace = true }
 uniffi = { workspace = true }

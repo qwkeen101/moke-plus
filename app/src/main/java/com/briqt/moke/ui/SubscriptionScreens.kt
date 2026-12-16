@@ -42,6 +42,7 @@ import com.briqt.moke.R
 import com.briqt.moke.data.ListState
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.StoreFailure
 import com.briqt.moke.data.StoreResult
 import com.briqt.moke.data.Subscription
@@ -80,7 +81,7 @@ internal fun subscriptionNodeMatches(node: SubscriptionNode, query: String): Boo
 fun SubscriptionEditScreen(
     initial: Subscription?,
     subscriptionState: ListState<Subscription>,
-    networks: List<NetworkEntry>,
+    networks: List<NetworkSummary>,
     latency: Map<String, NodeLatency>,
     onFetch: suspend (String) -> MokeViewModel.NodeParse,
     onSave: suspend (Subscription, Boolean, List<SubscriptionNode>?, Set<String>) -> StoreResult<Subscription>,

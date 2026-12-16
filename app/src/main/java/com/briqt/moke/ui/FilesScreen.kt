@@ -109,6 +109,8 @@ import com.briqt.moke.net.NetworkRecovery
 import com.briqt.moke.net.RecoveryKind
 import com.briqt.moke.terminal.sftp.RemoteEntry
 import com.briqt.moke.terminal.sftp.RemotePath
+import com.briqt.moke.terminal.sftp.TransferStorage
+import com.briqt.moke.terminal.sftp.TransferDirection
 import com.briqt.moke.terminal.sftp.TransferState
 import com.briqt.moke.terminal.sftp.TransferTask
 import com.briqt.moke.terminal.sftp.isValidEntryName
@@ -150,14 +152,16 @@ fun FilesScreen(
     onShowHidden: (Boolean) -> Unit,
     onUpload: (List<Uri>) -> Unit,
     overwrite: UploadConflict?,
-    onOverwriteConfirm: () -> Unit,
-    onOverwriteCancel: () -> Unit,
+    onOverwriteConfirm: (UploadConflict) -> Unit,
+    onOverwriteCancel: (UploadConflict) -> Unit,
     onDownload: (RemoteEntry) -> Unit,
     onPickDownloadDir: () -> Unit,
     onSendToTerminal: ((String) -> Unit)?,
     onClearError: () -> Unit,
-    onLoginNetwork: (com.briqt.moke.data.NetworkEntry) -> Unit = {},
-    onTaskResume: (String) -> Unit,
+    onLoginNetwork: (com.briqt.moke.data.NetworkSummary) -> Unit = {},
+    onTaskResume: (String, Long?) -> Unit,
+    storage: TransferStorage,
+    onRetryStorage: () -> Unit,
     onTaskCancel: (String) -> Unit,
     onTaskRemove: (String) -> Unit,
     onClearFinished: () -> Unit,
@@ -176,6 +180,16 @@ fun FilesScreen(
     var newFileOpen by remember { mutableStateOf(false) }
     var mkdirOpen by remember { mutableStateOf(false) }
     var gotoOpen by remember { mutableStateOf(false) }
+    val recoveryNotice = (storage as? TransferStorage.Ready)?.recovery
+    var showRecovery by remember(recoveryNotice) { mutableStateOf(false) }
+    LaunchedEffect(recoveryNotice) {
+        if (recoveryNotice?.claim() == true) {
+            showRecovery = true
+            kotlinx.coroutines.delay(5_000)
+            showRecovery = false
+        }
+    }
+    var restart by remember { mutableStateOf<TransferTask?>(null) }
     var selected by remember { mutableStateOf<RemoteEntry?>(null) }
     var renameTarget by remember { mutableStateOf<RemoteEntry?>(null) }
     var deleteTarget by remember { mutableStateOf<RemoteEntry?>(null) }
@@ -406,9 +420,24 @@ fun FilesScreen(
                 HorizontalDivider()
             }
 
+            if (showRecovery || storage is TransferStorage.ReadFailed || storage is TransferStorage.WritePending) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        when (storage) {
+                            TransferStorage.ReadFailed -> stringResource(R.string.transfer_store_read)
+                            is TransferStorage.WritePending -> stringResource(R.string.transfer_store_write)
+                            else -> recoveryNotice?.discarded?.let { stringResource(R.string.transfer_store_skipped, it) }
+                                ?: stringResource(R.string.transfer_store_reset)
+                        },
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!showRecovery) TextButton(onClick = onRetryStorage) { Text(stringResource(R.string.action_retry)) }
+                }
+            }
             if (state.error.isNotBlank()) {
                 val recovery = state.recovery ?: state.loginNetwork?.let { NetworkRecovery(RecoveryKind.LOGIN_NETWORK, it) }
-                ErrorBanner(state.error, onClearError, recovery, onRecover)
+                ErrorBanner(state.error, onClearError, recovery, state.host?.id, onRecover)
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { entriesBottom = it.boundsInRoot().bottom }) {
@@ -588,7 +617,7 @@ fun FilesScreen(
     // 覆盖远端文件必须问一次：被覆盖的是服务器上的东西，误操作代价比本地大。
     overwrite?.let { conflict ->
         AlertDialog(
-            onDismissRequest = onOverwriteCancel,
+            onDismissRequest = { onOverwriteCancel(conflict) },
             title = { Text(stringResource(R.string.files_overwrite_title)) },
             text = {
                 Text(
@@ -598,20 +627,40 @@ fun FilesScreen(
                 )
             },
             confirmButton = {
-                TextButton(onClick = onOverwriteConfirm) {
+                TextButton(onClick = { onOverwriteConfirm(conflict) }) {
                     Text(stringResource(R.string.files_overwrite_confirm), color = MaterialTheme.colorScheme.error)
                 }
             },
-            dismissButton = { TextButton(onClick = onOverwriteCancel) { Text(stringResource(R.string.action_cancel)) } },
+            dismissButton = { TextButton(onClick = { onOverwriteCancel(conflict) }) { Text(stringResource(R.string.action_cancel)) } },
         )
     }
 
     if (showQueue && tasks.isNotEmpty()) {
+        restart?.takeIf { it in tasks }?.let { task ->
+            val upload = task.direction == TransferDirection.UPLOAD
+            ConfirmDialog(
+                title = stringResource(R.string.transfer_restart),
+                message = task.name + "\n" + stringResource(
+                    if (upload) R.string.transfer_restart_upload else R.string.transfer_restart_download,
+                ),
+                confirmLabel = stringResource(R.string.transfer_restart),
+                destructive = upload,
+                onConfirm = {
+                    restart = null
+                    transferBarVisit.clearDismissedAndExpired(task.id)
+                    onTaskResume(task.id, task.restartId)
+                },
+                onDismiss = { restart = null },
+            )
+        }
         TransferQueueSheet(
             tasks = tasks,
-            onResume = { id ->
-                transferBarVisit.clearDismissedAndExpired(id)
-                onTaskResume(id)
+            onResume = { task ->
+                if (task.restartId != null) restart = task
+                else {
+                    transferBarVisit.clearDismissedAndExpired(task.id)
+                    onTaskResume(task.id, null)
+                }
             },
             onCancel = onTaskCancel,
             onRemove = onTaskRemove,
@@ -619,7 +668,7 @@ fun FilesScreen(
                 onClearFinished()
                 if (tasks.none { it.active || it.state == TransferState.FAILED }) showQueue = false
             },
-            onDismiss = { showQueue = false },
+            onDismiss = { restart = null; showQueue = false },
         )
     }
 }
@@ -854,7 +903,13 @@ private fun Crumbs(path: String, onNavigate: (String) -> Unit) {
 }
 
 @Composable
-private fun ErrorBanner(message: String, onDismiss: () -> Unit, recovery: NetworkRecovery?, onRecover: (NetworkRecovery) -> Unit) {
+private fun ErrorBanner(
+    message: String,
+    onDismiss: () -> Unit,
+    recovery: NetworkRecovery?,
+    hostId: String?,
+    onRecover: (NetworkRecovery) -> Unit,
+) {
     Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
         CenteredItem {
             Row(
@@ -868,11 +923,7 @@ private fun ErrorBanner(message: String, onDismiss: () -> Unit, recovery: Networ
                     modifier = Modifier.weight(1f),
                 )
                 if (recovery != null) {
-                    val label = when {
-                        recovery.kind == RecoveryKind.EDIT_HOST && recovery.targetHostId != null -> R.string.action_edit_jump_host
-                        recovery.kind == RecoveryKind.EDIT_HOST -> R.string.host_edit_title
-                        else -> recoveryActionLabel(recovery)
-                    }
+                    val label = recoveryActionLabel(recovery, hostId)
                     TextButton(onClick = { onRecover(recovery) }) {
                         Text(stringResource(label), color = MaterialTheme.colorScheme.onErrorContainer)
                     }
@@ -1091,7 +1142,7 @@ private fun TransferBar(
 @Composable
 private fun TransferQueueSheet(
     tasks: List<TransferTask>,
-    onResume: (String) -> Unit,
+    onResume: (TransferTask) -> Unit,
     onCancel: (String) -> Unit,
     onRemove: (String) -> Unit,
     onClearFinished: () -> Unit,
@@ -1131,8 +1182,8 @@ private fun TransferQueueSheet(
                                     Text(stringResource(R.string.files_transfer_remove))
                                 }
                                 else -> {
-                                    TextButton(onClick = { onResume(t.id) }) {
-                                        Text(stringResource(R.string.files_transfer_resume))
+                                    TextButton(onClick = { onResume(t) }) {
+                                        Text(stringResource(if (t.restartId == null) R.string.files_transfer_resume else R.string.transfer_restart))
                                     }
                                     TextButton(onClick = { onRemove(t.id) }) {
                                         Text(stringResource(R.string.files_transfer_remove))
@@ -1145,7 +1196,7 @@ private fun TransferQueueSheet(
                                 append(t.hostLabel)
                                 append(" · ")
                                 append(RemotePath.formatSize(t.done))
-                                if (t.total > 0) {
+                                if (t.total >= 0) {
                                     append(" / ")
                                     append(RemotePath.formatSize(t.total))
                                 }

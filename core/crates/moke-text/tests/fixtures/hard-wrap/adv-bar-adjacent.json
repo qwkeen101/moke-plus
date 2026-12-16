@@ -1,0 +1,41 @@
+{
+ "source": "Constructed: Two addresses joined by a vertical bar, with a bar below in the same column. The bar may be a pane border: neither address reaches across it, and both have to be picked.",
+ "columns": 40,
+ "height": 3,
+ "stream": "https://a.test/a|https://b.test/b\r\n                |x\r\n",
+ "rows": [
+  "-|https://a.test/a|https://b.test/b",
+  "-|                |x",
+  "-|"
+ ],
+ "links": [
+  {
+   "url": "https://a.test/a",
+   "inferred": false,
+   "candidates": [],
+   "action": "open",
+   "cells": [
+    [
+     0,
+     0,
+     16
+    ]
+   ],
+   "may_be_cut": true
+  },
+  {
+   "url": "https://b.test/b",
+   "inferred": false,
+   "candidates": [],
+   "action": "open",
+   "cells": [
+    [
+     0,
+     17,
+     33
+    ]
+   ],
+   "needs_confirm": true
+  }
+ ]
+}

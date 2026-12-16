@@ -1,5 +1,6 @@
 package com.briqt.moke.terminal
 
+import com.briqt.moke.core.uniffi.sessionSafeText
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.nio.ByteBuffer
@@ -17,11 +18,12 @@ data class SessionDirectory(val path: String, val targetKey: String, val targetL
 internal const val SESSION_PATH_LIMIT = 4096
 internal const val SESSION_TITLE_LIMIT = 4096
 
+/** Single-line terminal-safe text within [limit] UTF-16 units; an unpaired surrogate is never safe. */
 internal fun safeSessionText(value: String, limit: Int): Boolean =
-    value.length <= limit && value.none { it.isISOControl() || it == ' ' || it == ' ' } &&
-        validSurrogates(value)
+    wellFormedUtf16(value) && sessionSafeText(value, limit)
 
-private fun validSurrogates(value: String): Boolean {
+/** Only well-formed UTF-16 can cross into the core. */
+internal fun wellFormedUtf16(value: String): Boolean {
     var i = 0
     while (i < value.length) {
         val c = value[i++]
@@ -30,6 +32,22 @@ private fun validSurrogates(value: String): Boolean {
         } else if (c.isLowSurrogate()) return false
     }
     return true
+}
+
+/** Display text for the core: an unpaired surrogate (never produced by real input) becomes U+FFFD. */
+internal fun String.coreText(): String = if (wellFormedUtf16(this)) this else buildString(length) {
+    var i = 0
+    while (i < this@coreText.length) {
+        val c = this@coreText[i++]
+        when {
+            c.isHighSurrogate() && i < this@coreText.length && this@coreText[i].isLowSurrogate() -> {
+                append(c)
+                append(this@coreText[i++])
+            }
+            c.isSurrogate() -> append('\uFFFD')
+            else -> append(c)
+        }
+    }
 }
 
 /** A report's host is a claim by the terminal application, not authenticated remote identity. */
@@ -104,6 +122,9 @@ internal class SessionDirectoryTarget(
         return if (host == address) SessionDirectory(report.path, key("target"), label)
         else SessionDirectory(report.path, key("report", host), host)
     }
+
+    /** Whether [report] names the machine the session connects to, so its path is a path there. */
+    fun names(report: OscDirectoryReport): Boolean = reported(report)?.targetKey == key("target")
 }
 
 /** Small lifecycle holder shared by callbacks and observation; it never starts an observation. */
@@ -155,6 +176,9 @@ internal class SessionMetadata(private val scope: TmuxScope, private val target:
         oscHint = if (tmux.currentBinding != null) null else parsed?.path
         publish()
     }
+
+    /** Whether a directory report names the machine this session connects to. */
+    fun fromTarget(report: OscDirectoryReport): Boolean = target.names(report)
 
     fun end() = synchronized(lock) { endLocked() }
 

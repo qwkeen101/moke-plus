@@ -228,7 +228,7 @@ fn equivalent_mapping<T>(
     mapping
 }
 
-fn normalize_pem(pem: &str) -> String {
+pub(crate) fn normalize_pem(pem: &str) -> String {
     pem.strip_prefix('\u{feff}')
         .unwrap_or(pem)
         .replace("\r\n", "\n")

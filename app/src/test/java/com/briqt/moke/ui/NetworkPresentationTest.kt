@@ -3,6 +3,8 @@ package com.briqt.moke.ui
 import com.briqt.moke.R
 import com.briqt.moke.data.NetworkEntry
 import com.briqt.moke.data.NetworkKind
+import com.briqt.moke.data.NetworkSummary
+import com.briqt.moke.data.summary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,13 +32,13 @@ class NetworkPresentationTest {
     }
 
     @Test fun `proxies are grouped by category with uncategorized last`() {
-        val a = NetworkEntry(id = "a", name = "a", group = "Work")
-        val b = NetworkEntry(id = "b", name = "b")
-        val c = NetworkEntry(id = "c", name = "c", group = "airport")
-        val d = NetworkEntry(id = "d", name = "d", group = " Work ")
+        val a = NetworkEntry(id = "a", name = "a", kind = NetworkKind.PROXY, group = "Work").summary()
+        val b = NetworkEntry(id = "b", name = "b", kind = NetworkKind.PROXY).summary()
+        val c = NetworkEntry(id = "c", name = "c", kind = NetworkKind.PROXY, group = "airport").summary()
+        val d = NetworkEntry(id = "d", name = "d", kind = NetworkKind.PROXY, group = " Work ").summary()
         assertEquals(listOf("airport" to listOf(c), "Work" to listOf(a, d), "" to listOf(b)), proxyGroups(listOf(a, b, c, d)))
         assertEquals(listOf(null to listOf(b)), proxyGroups(listOf(b)))
-        assertEquals(emptyList<Pair<String?, List<NetworkEntry>>>(), proxyGroups(emptyList()))
+        assertEquals(emptyList<Pair<String?, List<NetworkSummary>>>(), proxyGroups(emptyList()))
         assertEquals(listOf("airport", "Work"), proxyGroupNames(listOf(a, b, c, d)))
     }
 

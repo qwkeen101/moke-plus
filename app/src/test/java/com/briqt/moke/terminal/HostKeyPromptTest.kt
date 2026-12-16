@@ -26,8 +26,13 @@ class HostKeyPromptTest {
     /** 在后台线程发起一次 ask，返回取答案用的队列。 */
     private fun askAsync(target: String = "example.com:22"): ArrayBlockingQueue<Boolean> {
         val result = ArrayBlockingQueue<Boolean>(1)
-        Thread { result.put(HostKeyPrompt.ask(target, "SHA256:abc", "ssh-ed25519")) }.start()
+        Thread { result.put(HostKeyPrompt.ask(target, "SHA256:abc", "ssh-ed25519").approvedAndReleased()) }.start()
         return result
+    }
+
+    private fun HostKeyPrompt.Answer.approvedAndReleased(): Boolean = when (this) {
+        is HostKeyPrompt.Answer.Approved -> { close(); true }
+        else -> false
     }
 
     private fun awaitPending(): HostKeyPrompt.Request {
@@ -73,11 +78,6 @@ class HostKeyPromptTest {
         assertEquals(true, result.poll(2, TimeUnit.SECONDS))
     }
 
-    /**
-     * mosh 主机一次连接会同时开引导连接与 tmux 控制连接，两条都撞上未知密钥：必须共用一次弹窗和
-     * 同一个答案。各弹一次的话，用户要为同一台主机点两次，而排在后面那条还会因为等待超过 sshj
-     * 握手超时而失败——实测就是这么把 mosh 会话弄挂的。
-     */
     @Test
     fun `同一台主机的并发首连共用一次弹窗和同一个答案`() {
         val first = askAsync("same.example:22")
@@ -92,6 +92,29 @@ class HostKeyPromptTest {
         assertEquals(true, first.poll(2, TimeUnit.SECONDS))
         assertEquals(true, second.poll(2, TimeUnit.SECONDS))
         assertNull(HostKeyPrompt.pending.value)
+    }
+
+    @Test
+    fun cancellingOneWaiterDoesNotDismissAnotherHandshakesPrompt() {
+        val first = askAsync()
+        val request = awaitPending()
+        val owner = TailscaleSshAuth.Owner()
+        val answer = ArrayBlockingQueue<Boolean>(1)
+        val second = Thread {
+            answer.put(HostKeyPrompt.ask(request.target, request.fingerprint, request.keyType, owner).approvedAndReleased())
+        }.apply { start() }
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (second.state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(Thread.State.TIMED_WAITING, second.state)
+            owner.cancel()
+            assertEquals(false, answer.poll(2, TimeUnit.SECONDS))
+            assertEquals(request, HostKeyPrompt.pending.value)
+            HostKeyPrompt.resolve(request.id, true)
+            assertEquals(true, first.poll(2, TimeUnit.SECONDS))
+        } finally {
+            owner.cancel()
+        }
     }
 
     @Test
@@ -112,4 +135,27 @@ class HostKeyPromptTest {
         HostKeyPrompt.resolve(secondReq.id, true)
         assertEquals(true, second.poll(2, TimeUnit.SECONDS))
     }
+
+    @Test
+    fun approvedTargetStaysReservedUntilTheApprovalIsClosed() {
+        val approvals = ArrayBlockingQueue<HostKeyPrompt.Answer>(1)
+        Thread { approvals.put(HostKeyPrompt.ask("same.example:22", "SHA256:a", "ssh-ed25519")) }.start()
+        val request = awaitPending()
+        HostKeyPrompt.resolve(request.id, true)
+        val approval = approvals.poll(2, TimeUnit.SECONDS) as HostKeyPrompt.Answer.Approved
+        assertNull(HostKeyPrompt.pending.value)
+
+        val committed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val later = ArrayBlockingQueue<HostKeyPrompt.Answer>(1)
+        Thread { later.put(HostKeyPrompt.ask("same.example:22", "SHA256:b", "ssh-ed25519") { !committed.get() }) }.start()
+        // The second key waits behind the approved one and is never shown as a first use.
+        assertNull(later.poll(300, TimeUnit.MILLISECONDS))
+        assertNull(HostKeyPrompt.pending.value)
+
+        committed.set(true)
+        approval.close()
+        assertEquals(HostKeyPrompt.Answer.Superseded, later.poll(2, TimeUnit.SECONDS))
+        assertNull(HostKeyPrompt.pending.value)
+    }
+
 }

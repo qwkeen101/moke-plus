@@ -6,6 +6,7 @@ import android.os.Message;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 传输无关的终端会话：把 {@link TerminalEmulator}（解析/渲染状态）与一个 {@link TerminalTransport}
@@ -71,6 +72,9 @@ public class TerminalSession extends TerminalOutput {
     TerminalEmulator mEmulator;
 
     /** 远端输出队列：传输读线程写入，主线程读出后喂给 {@link TerminalEmulator#append}. */
+    // One wakeup drains the entire byte queue. Extra queued messages can otherwise
+    // monopolize the main thread well after a burst of terminal output.
+    private final AtomicBoolean mInputPending = new AtomicBoolean();
     final ByteQueue mProcessToTerminalIOQueue = new ByteQueue(64 * 1024);
 
     /** 用于把 code point 编码为 UTF-8 再发送。 */
@@ -179,7 +183,7 @@ public class TerminalSession extends TerminalOutput {
     /** 传输层收到远端字节后调用（任意线程）：入队并通知主线程喂给 emulator。 */
     public void processToEmulator(byte[] buffer, int length) {
         if (length <= 0) return;
-        if (mProcessToTerminalIOQueue.write(buffer, 0, length)) {
+        if (mProcessToTerminalIOQueue.write(buffer, 0, length) && mInputPending.compareAndSet(false, true)) {
             mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT);
         }
     }
@@ -197,6 +201,16 @@ public class TerminalSession extends TerminalOutput {
             mTransport.write(data, offset, count);
         } catch (Exception e) {
             Logger.logStackTraceWithMessage(mClient, LOG_TAG, "transport write error", e);
+        }
+    }
+
+    /** True once the input queue accepts this entire paste, without waiting for remote I/O. */
+    public boolean tryPaste(String text) {
+        if (mFinished || mEmulator == null) return false;
+        try {
+            return mTransport.tryWrite(mEmulator.formatPaste(text).getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -301,6 +315,11 @@ public class TerminalSession extends TerminalOutput {
     }
 
     @Override
+    public void onRemoteCopyTextToClipboard(String text) {
+        if (mClient != null) mClient.onRemoteCopyTextToClipboard(this, text);
+    }
+
+    @Override
     public void onPasteTextFromClipboard() {
         if (mClient != null) mClient.onPasteTextFromClipboard(this);
     }
@@ -332,6 +351,8 @@ public class TerminalSession extends TerminalOutput {
 
         @Override
         public void handleMessage(Message msg) {
+            // Clear before reading so concurrent input can always schedule another drain.
+            if (msg.what == MSG_NEW_INPUT) mInputPending.set(false);
             int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
             if (bytesRead > 0 && mEmulator != null) {
                 mEmulator.append(mReceiveBuffer, bytesRead);

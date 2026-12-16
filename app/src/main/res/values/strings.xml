@@ -11,6 +11,7 @@
     <string name="action_cancel">Cancel</string>
     <string name="action_save">Save</string>
     <string name="action_retry">Retry</string>
+    <string name="action_use_ssh">Use SSH this time</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_ok">OK</string>
     <string name="action_close">Close</string>
@@ -191,7 +192,6 @@
     <string name="extra_keys_reset">Restore default</string>
     <string name="extra_keys_reset_title">Reset shortcut keys?</string>
     <string name="extra_keys_reset_message">Custom slots, key combos, and display settings will be reset.</string>
-    <string name="extra_keys_pick">Choose a key</string>
     <string name="key_mod_once">%1$s, next key</string>
     <string name="key_mod_locked">%1$s, locked</string>
     <string name="show_keyboard">Show keyboard</string>
@@ -205,6 +205,7 @@
     <string name="keys_panel_collapse">Collapse</string>
     <string name="keys_section_displaced">Removed from bottom rows</string>
     <string name="keys_section_edit">Editing</string>
+    <string name="keys_section_symbols">Symbols</string>
     <string name="keys_section_fn">Function</string>
     <string name="keys_section_ctrl">Control</string>
     <string name="composer_title">Text</string>
@@ -355,6 +356,14 @@
 
     <!-- 传输层（终端内提示，换行 \r\n 由代码补） -->
     <string name="ssh_via_jump">[moke] Connecting via jump host %1$s…</string>
+    <string name="sftp_permission_denied">Permission denied by the server.</string>
+    <string name="sftp_unsupported">The server does not support this file operation.</string>
+    <string name="viewer_is_directory">Can\'t preview a directory.</string>
+    <string name="sftp_operation_failed">The remote file operation failed.</string>
+    <string name="ssh_auth_failed">SSH authentication failed. Check your credentials.</string>
+    <string name="ssh_unknown_host">Could not resolve the host name.</string>
+    <string name="ssh_connection_reset">The SSH connection was closed.</string>
+    <string name="ssh_protocol_error">SSH protocol error.</string>
     <string name="ssh_connection_lost">[SSH connection lost: %1$s]</string>
     <string name="startup_command_exited">[moke] startup command \"%1$s\" exited with %2$d</string>
     <string name="mosh_unavailable">This install does not include mosh. Use SSH.</string>
@@ -362,6 +371,7 @@
     <string name="mosh_client_starting">[moke] Port %1$d</string>
     <string name="mosh_connect_failed">[mosh failed: %1$s]</string>
     <string name="hostkey_first_seen">First connection to %1$s; host fingerprint saved: %2$s</string>
+    <string name="hostkey_first_seen_unsaved">First connection to %1$s; trusted this time, but the host fingerprint %2$s could not be saved</string>
     <string name="hostkey_changed">Host key changed. Connection rejected.\nSaved %1$s\nThis connection %2$s</string>
     <string name="hostkey_changed_title">Host key changed</string>
     <string name="hostkey_changed_rejected">Connection rejected.</string>
@@ -376,6 +386,7 @@
     <string name="hostkey_clear_hint">Saved: %1$s</string>
     <string name="hostkey_none">No fingerprint saved for this host yet</string>
     <string name="hostkey_cleared">Cleared</string>
+    <string name="hostkey_clear_failed">Couldn\'t clear the host fingerprint. Try again.</string>
 
     <!-- 覆盖 vendored terminal-view 的选中菜单文案（app 资源优先于 library，随 App 语言本地化；不改 vendored 组件） -->
     <string name="copy_text">Copy</string>
@@ -440,7 +451,10 @@
     <!-- 0.1.20: credential store / connect feedback / font notes -->
     <string name="hosts_unreadable_title">Couldn\'t read saved hosts. The stored data has been kept.</string>
     <string name="ssh_connecting">[moke] Connecting to %1$s…</string>
-    <string name="mosh_bootstrap_unparsed">Could not start mosh\n%1$s</string>
+    <string name="mosh_bootstrap_unparsed">Could not start mosh</string>
+    <string name="mosh_server_missing">Couldn\'t find mosh-server. Check its installation and PATH.</string>
+    <string name="mosh_server_exit_status">mosh-server exited with status %1$d</string>
+    <string name="mosh_bootstrap_timeout">mosh-server timed out after %1$d seconds.</string>
     <string name="font_note_jetbrains_mono">Bundled default · CJK uses the system unless a fallback is selected</string>
     <string name="font_note_noto_sans_sc">Local CJK font · Common Han characters</string>
     <string name="font_note_fira_code">Ligatures</string>
@@ -480,6 +494,8 @@
     <string name="action_clear_fingerprint">Clear</string>
     <string name="reset_default_confirm">Reset all appearance settings to their defaults? Your current font, color scheme, size and cursor settings will be replaced.</string>
     <!-- 终端链接操作条 -->
+    <string name="terminal_preview_unavailable">File preview is unavailable for this session.</string>
+    <string name="link_copy">Copy link</string>
     <string name="link_open">Open</string>
     <string name="link_copied">Link copied</string>
     <string name="link_open_failed">No app can open this link</string>
@@ -499,6 +515,11 @@
     <string name="fwd_local_port_invalid">Enter 1024–65535, or leave empty</string>
     <string name="fwd_open_failed">Could not forward port %1$d</string>
     <string name="link_forward_open">Forward &amp; open</string>
+    <string name="link_cut_hint">Address may be incomplete</string>
+    <string name="link_incomplete_copy_hint">Host or port may be incomplete. Copy only.</string>
+    <string name="path_directory_unknown">Can\'t resolve path. Copy only.</string>
+    <string name="path_directory_changed">Directory changed. Select the path again.</string>
+    <string name="viewer_file_missing">File not found: %1$s</string>
     <string name="menu_port_forward">Port forwarding</string>
     <string name="field_forward_ports">Forward ports</string>
     <string name="field_forward_ports_hint">5173, 8080</string>
@@ -512,6 +533,7 @@
     <string name="route_missing_network">This host\'s network was deleted. Edit the host to choose another.</string>
     <string name="route_jump_chain">This host\'s jump host uses a jump host itself. Only one jump host is supported.</string>
     <string name="route_unreadable_networks">Couldn\'t read saved networks. The stored data has been kept. Try again.</string>
+    <string name="route_changed">Connection settings have changed. Open the connection again.</string>
     <string name="route_loading">Saved hosts are still loading. Try again in a moment.</string>
     <string name="net_via">[moke] Connecting through “%1$s”…</string>
     <string name="net_err_needs_login">“%1$s” is not logged in.</string>
@@ -751,4 +773,54 @@
     <string name="telnet_backspace_ctrl_h_desc">Sends 0x08 · For legacy switches and VTYs</string>
     <string name="host_section_target">Target &amp; routing</string>
     <string name="host_section_auth">Authentication &amp; session</string>
+    <!-- 终端附件：粘贴或分享文件上传 -->
+    <string name="attach_menu">Upload attachments</string>
+    <string name="attach_images">Choose images</string>
+    <string name="attach_documents">Choose files</string>
+    <string name="attach_picker_failed">Could not open the file picker.</string>
+    <string name="attach_paste_upload">Upload and paste</string>
+    <plurals name="attach_uploading">
+        <item quantity="one">Uploading %1$d file · %2$s</item>
+        <item quantity="other">Uploading %1$d files · %2$s</item>
+    </plurals>
+    <plurals name="attach_uploaded_inserted">
+        <item quantity="one">Uploaded %1$d file and inserted its path</item>
+        <item quantity="other">Uploaded %1$d files and inserted their paths</item>
+    </plurals>
+    <plurals name="attach_uploaded">
+        <item quantity="one">Uploaded %1$d file to %2$s</item>
+        <item quantity="other">Uploaded %1$d files to %2$s</item>
+    </plurals>
+    <plurals name="attach_confirm">
+        <item quantity="one">Upload %1$d clipboard file and insert its path?</item>
+        <item quantity="other">Upload %1$d clipboard files and insert their paths?</item>
+    </plurals>
+    <string name="attach_upload">Upload</string>
+    <string name="attach_session_gone">Session disconnected</string>
+    <string name="attach_insert">Insert path</string>
+    <string name="attach_insert_failed">Could not insert the path. Try again or copy it.</string>
+    <string name="attach_copy_failed">Could not copy path. Try again.</string>
+    <string name="attach_failed">Upload failed: %1$s</string>
+    <string name="attach_unsafe_dir">The remote folder %1$s is not private to this account. Upload stopped.</string>
+    <string name="attach_unreadable">Couldn\'t read the file to upload.</string>
+    <string name="attach_telnet">Telnet sessions can\'t upload files.</string>
+    <string name="attach_busy">Upload in progress</string>
+    <string name="attach_no_name">Too many files with this name on the server. Couldn\'t create a new one.</string>
+    <string name="share_target_label">Upload to terminal</string>
+    <plurals name="share_title">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <string name="share_files_named">%1$s (%2$s total)</string>
+    <plurals name="share_submit">
+        <item quantity="one">Upload and insert path</item>
+        <item quantity="other">Upload and insert paths</item>
+    </plurals>
+    <string name="share_no_session">No sessions available. Connect, then select the files again.</string>
+    <string name="share_connect">Go to connections</string>
+    <string name="attach_upload_in_progress">Uploading</string>
+    <string name="attach_connecting">Connecting</string>
+    <string name="attach_missing_user">Missing remote username</string>
+    <string name="attach_changed">The session has changed. Select again.</string>
+    <string name="share_no_files">Only files and images can be shared to Moke.</string>
 </resources>

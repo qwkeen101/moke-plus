@@ -139,7 +139,9 @@ internal fun subscriptionNodes(json: String): Pair<List<SubscriptionNode>, Int> 
     return keyedNodes(entries) to skipped
 }
 
-internal fun endpointKey(e: NetworkEntry): String = "${e.proxyType.wireName}|${e.proxyHost.lowercase()}|${e.proxyPort}"
+internal fun endpointKey(e: NetworkEntry): String = endpointKey(e.proxyType, e.proxyHost, e.proxyPort)
+internal fun endpointKey(e: NetworkSummary): String = endpointKey(e.proxyType, e.proxyHost, e.proxyPort)
+private fun endpointKey(type: ProxyType, host: String, port: Int): String = "${type.wireName}|${host.lowercase()}|$port"
 
 /** 名称是订阅里最稳定的身份；没有名称时用「协议|地址|端口」，重名的按出现顺序加序号。 */
 internal fun keyedNodes(entries: List<NetworkEntry>): List<SubscriptionNode> {
@@ -239,11 +241,11 @@ internal fun detachSubscription(current: List<NetworkEntry>, subscriptionId: Str
     }
 
 /** 订阅里哪些节点已经保存过（按身份对上，与合并时的规则一致）。 */
-internal fun savedSubscriptionKeys(current: List<NetworkEntry>, subscriptionId: String, nodes: List<SubscriptionNode>): Set<String> {
+internal fun savedSubscriptionKeys(current: List<NetworkSummary>, subscriptionId: String, nodes: List<SubscriptionNode>): Set<String> {
     val owned = current.filter { it.kind == NetworkKind.PROXY && it.subscriptionId == subscriptionId }
     val keys = owned.map { it.subscriptionKey }.toMutableSet()
     val result = nodes.filter { it.key in keys }.map { it.key }.toMutableSet()
-    val endpoints = owned.filter { e -> nodes.none { it.key == e.subscriptionKey } }.map(::endpointKey).toMutableList()
+    val endpoints = owned.filter { e -> nodes.none { it.key == e.subscriptionKey } }.map { endpointKey(it) }.toMutableList()
     for (node in nodes) if (node.key !in result && endpoints.remove(endpointKey(node.entry))) result += node.key
     return result
 }

@@ -5,7 +5,7 @@ import com.briqt.moke.R
 import com.briqt.moke.core.uniffi.FfiReleaseCandidate
 import com.briqt.moke.core.uniffi.semverIsNewer
 import com.briqt.moke.core.uniffi.semverPickLatest
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.localized
 import com.briqt.moke.net.NetworkManager
 import kotlinx.coroutines.Dispatchers
@@ -60,7 +60,7 @@ object UpdateChecker {
         context: Context,
         includePrerelease: Boolean = false,
         networks: NetworkManager? = null,
-        proxy: NetworkEntry? = null,
+        proxy: NetworkSummary? = null,
     ): UpdateStatus = withContext(Dispatchers.IO) {
         // 硬超时兜底：经代理建连可能略慢，给 20 秒总预算确保不会永转。
         val timeoutMs = if (proxy != null) 20_000L else 12_000L

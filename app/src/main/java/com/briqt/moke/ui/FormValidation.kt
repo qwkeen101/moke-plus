@@ -1,7 +1,10 @@
 package com.briqt.moke.ui
 
-import com.briqt.moke.data.KeyEntry
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.core.uniffi.formHost
+import com.briqt.moke.core.uniffi.formPort
+import com.briqt.moke.core.uniffi.formUsername
+import com.briqt.moke.data.KeySummary
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.NetworkKind
 import com.briqt.moke.data.ProxyType
 import java.net.URI
@@ -19,16 +22,11 @@ internal fun changedProxyPort(text: String, old: ProxyType, new: ProxyType): Str
 
 /** Local syntax checks only; saving a draft never performs DNS or connects to a server. */
 internal object FormValidation {
-    fun port(text: String, minimum: Int = 1): Int? {
-        val value = text.trim()
-        if (value.isEmpty() || value.any { it !in '0'..'9' }) return null
-        return value.toIntOrNull()?.takeIf { it in minimum..65535 }
-    }
+    fun port(text: String, minimum: Int = 1): Int? = formPort(text, minimum)
 
-    fun host(text: String): Boolean = text.trim().let { value ->
-        value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size <= 253 &&
-            value.none { it.isWhitespace() || it in "/\\@\u0000" }
-    }
+    fun host(text: String): Boolean = formHost(text)
+
+    fun username(text: String): Boolean = formUsername(text)
 
     fun proxyHost(text: String): Boolean = text.trim().let { value ->
         value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size <= 253 &&
@@ -69,10 +67,10 @@ internal object FormValidation {
         }
     }
 
-    fun duplicateName(name: String, id: String, kind: NetworkKind, entries: List<NetworkEntry>): Boolean =
+    fun duplicateName(name: String, id: String, kind: NetworkKind, entries: List<NetworkSummary>): Boolean =
         entries.any { it.id != id && it.kind == kind && it.name.trim().equals(name.trim(), ignoreCase = true) }
 
-    fun duplicateKeyName(name: String, id: String, entries: List<KeyEntry>): Boolean =
+    fun duplicateKeyName(name: String, id: String, entries: List<KeySummary>): Boolean =
         entries.any { it.id != id && it.name.trim().equals(name.trim(), ignoreCase = true) }
 
     // ---- VLESS / Hysteria2 / Trojan（与 netbridge 的 nodenet.Normalize 同一套规则，保存前先在本地拦下） ----

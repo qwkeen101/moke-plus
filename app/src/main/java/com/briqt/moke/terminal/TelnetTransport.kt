@@ -3,16 +3,18 @@ package com.briqt.moke.terminal
 import android.content.Context
 import com.briqt.moke.MokeApplication
 import com.briqt.moke.R
-import com.briqt.moke.data.Host
-import com.briqt.moke.data.NetworkEntry
+import com.briqt.moke.data.ConnectionAccess
+import com.briqt.moke.data.Route
+import com.briqt.moke.data.HostSummary
+import com.briqt.moke.data.NetworkSummary
 import com.briqt.moke.data.TelnetBackspace
 import com.briqt.moke.data.TelnetCharset
 import com.briqt.moke.localized
-import com.briqt.moke.net.NetworkException
 import com.briqt.moke.net.NetworkFailover
+import com.briqt.moke.net.NetworkRecovery
 import com.briqt.moke.net.NetworkSocket
 import com.briqt.moke.net.connectFailureText
-import com.briqt.moke.net.networkException
+import com.briqt.moke.net.networkRecovery
 import com.briqt.moke.net.worthFailover
 import com.termux.terminal.TerminalScrollToken
 import com.termux.terminal.TerminalSession
@@ -25,7 +27,6 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import net.schmizz.sshj.SSHClient
 
 /**
  * Telnet 传输实现（面向交换机 / 路由器维护场景）：
@@ -33,15 +34,19 @@ import net.schmizz.sshj.SSHClient
  * - 不存储或自动注入密码，连接建立后由用户在终端内交互输入；
  * - 内置 RFC 854/1073/1091 选项协商、NVT `CR LF` 换行、流式 `UTF-8 / GB18030` 转码与 `DEL / ^H` 退格兼容。
  */
-class TelnetTransport(
-    private val host: Host,
+class TelnetTransport internal constructor(
+    private val host: HostSummary,
     context: Context,
-    private val jumpHost: Host? = null,
-    private val network: NetworkEntry? = null,
-    private val onNetworkError: (NetworkException) -> Unit = {},
+    private val jumpHost: HostSummary? = null,
+    private val network: NetworkSummary? = null,
+    private val onRecovery: (NetworkRecovery) -> Unit = {},
+    private val suppressLogin: Boolean = false,
+    private val access: ConnectionAccess = (context.applicationContext as MokeApplication).connectionAccess,
+    expectedEpoch: Long? = null,
 ) : TerminalTransport {
 
     private val appContext = context.applicationContext
+    private val binding = access.bind(Route.Ok(host, jumpHost, network), expectedEpoch)
     private val resources = TransportResources()
     internal val authenticationOwner = TailscaleSshAuth.Owner()
     private val closed get() = resources.closed
@@ -49,8 +54,6 @@ class TelnetTransport(
     private val closeRequested = AtomicBoolean()
 
     @Volatile private var rawSocket: Socket? = null
-    @Volatile private var pendingJumpClient: SSHClient? = null
-    @Volatile private var jumpTunnel: SshConnector.DirectTunnel? = null
     @Volatile private var out: OutputStream? = null
     @Volatile private var loginThread: Thread? = null
 
@@ -91,6 +94,7 @@ class TelnetTransport(
 
         Thread({
             try {
+                val commands = access.commands(binding)
                 val target = if (host.port != 23) "${host.host}:${host.port}" else host.host
                 feed(session, "\r\n" + appContext.localized(R.string.telnet_connecting, target) + "\r\n")
                 if (jumpHost != null) {
@@ -103,33 +107,17 @@ class TelnetTransport(
                 val input: InputStream
                 val output: OutputStream
                 if (jumpHost != null) {
-                    val connector = SshConnector(appContext) { msg ->
+                    val connector = SshConnector(appContext, access) { msg ->
                         feed(session, "\r\n" + msg + "\r\n")
                     }
                     connector.onRouteNotice = { msg -> feed(session, msg + "\r\n") }
                     val tunnel = resources.own(
-                        connector.openDirectTunnel(
-                            targetHost = host.host,
-                            targetPort = host.port,
-                            jumpHost = jumpHost,
-                            network = network,
-                            heartbeat = true,
-                            authOwner = authenticationOwner,
-                            onJumpCreated = { jc ->
-                                pendingJumpClient = jc
-                                if (closed) {
-                                    runCatching { jc.socket?.close() }
-                                    runCatching { jc.disconnect() }
-                                }
-                            },
-                        ).also {
-                            jumpTunnel = it
-                            pendingJumpClient = null
-                        }
+                        connector.openDirectTunnel(binding, authenticationOwner)
                     ) { it.close() }
                     input = tunnel.channel.inputStream
                     output = tunnel.channel.outputStream
                 } else {
+                    // 主机配了备用网络时：主网络在网络层不通就接着走备用（见 NetworkFailover）。
                     val candidates = NetworkFailover.candidates(host, network) { entry ->
                         (appContext as MokeApplication).networks.measureLatency(entry, NetworkFailover.QUICK_TEST_MS)
                     }
@@ -141,7 +129,7 @@ class TelnetTransport(
                         if (closed) throw IOException("cancelled")
                         val socket = resources.own(
                             (if (candidate != null) {
-                                NetworkSocket((appContext as MokeApplication).networks, candidate)
+                                NetworkSocket((appContext as MokeApplication).networks, candidate) { access.check(binding) }
                             } else {
                                 Socket()
                             }).also { rawSocket = it }
@@ -158,8 +146,8 @@ class TelnetTransport(
                         } catch (t: Throwable) {
                             runCatching { socket.close() }
                             val next = candidates.getOrNull(index + 1) ?: throw t
-                            if (closed || (!t.worthFailover() && !(candidate != null && t is IOException))) throw t
-                            feed(session, appContext.localized(R.string.net_failover_to, candidate?.name.orEmpty(), next.name) + "\r\n")
+                            if (closed || !t.worthFailover(viaNetwork = candidate != null)) throw t
+                            feed(session, appContext.localized(R.string.net_failover_to, candidate?.name.orEmpty(), next?.name.orEmpty()) + "\r\n")
                         }
                     }
                     val socket = requireNotNull(connectedSocket)
@@ -192,7 +180,7 @@ class TelnetTransport(
 
                 if (!resources.establish { onEstablished?.invoke() }) return@Thread
 
-                val loginCmd = host.loginCommand
+                val loginCmd = if (suppressLogin) "" else commands.login
                 val lastOut = AtomicLong(0L)
                 if (loginCmd.isNotBlank()) {
                     loginThread = Thread({
@@ -235,7 +223,7 @@ class TelnetTransport(
                     if (closeRequested.get()) {
                         session.onTransportFinished(0)
                     } else if (!established) {
-                        t.networkException()?.let(onNetworkError)
+                        t.networkRecovery()?.let(onRecovery)
                         session.onTransportConnectFailed(t.connectFailureText(appContext))
                     } else {
                         feed(session, "\r\n" + appContext.localized(R.string.telnet_connection_lost, t.message ?: "") + "\r\n")
@@ -248,8 +236,6 @@ class TelnetTransport(
                 engine.close()
                 out = null
                 rawSocket = null
-                pendingJumpClient = null
-                jumpTunnel = null
             }
         }, "moke-telnet-${host.host}").start()
     }
@@ -333,13 +319,8 @@ class TelnetTransport(
             engine.close()
         }
         val sock = rawSocket
-        val pendingJump = pendingJumpClient
-        val tunnel = jumpTunnel
         Thread({
             runCatching { sock?.close() }
-            runCatching { pendingJump?.socket?.close() }
-            runCatching { pendingJump?.disconnect() }
-            tunnel?.abortSockets()
             cleanup()
         }, "moke-telnet-close").start()
     }
